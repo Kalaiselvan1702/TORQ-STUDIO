@@ -256,7 +256,7 @@ def test_e_model_identity_preservation_in_metadata():
 @pytest.mark.asyncio
 async def test_f_gateway_fallback_tracking():
     """Test F: ModelGateway failover sets fallback_used=True and records requested vs actual model."""
-    settings = Settings()
+    settings = Settings(allow_cloud_inference=True, allow_cloud_code_context=True)
     # Configure Groq -> Ollama order
     settings.model_provider_order = [ProviderName.GROQ, ProviderName.OLLAMA]
     

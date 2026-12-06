@@ -531,8 +531,14 @@ def create_ui_app(
     static_dir = Path(__file__).parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    settings_injected = settings is not None
     settings = settings or Settings()
+    app.state.settings = settings
     shared_gateway = ModelGateway(settings)
+
+    def _resolve_live_settings() -> Settings:
+        """Use explicitly injected app settings when provided, else load current env/.env."""
+        return settings.model_copy() if settings_injected else Settings()
     app.state.gateway = shared_gateway
     api_token = os.environ.get("TORQ_API_TOKEN") or secrets.token_urlsafe(32)
     app.state.api_token = api_token
@@ -747,7 +753,7 @@ def create_ui_app(
     @app.get("/api/status")
     async def get_status(probe: bool = Query(False, description="Optionally probe cloud provider metadata")) -> dict[str, Any]:
         """Return system readiness, real configuration, provider availability, git info, and sandbox health."""
-        live_settings = Settings()
+        live_settings = _resolve_live_settings()
         ws_path_obj = Path(state_store["ws_root"])
         ws_accessible = ws_path_obj.exists() and ws_path_obj.is_dir()
         ws_writable = bool(ws_accessible and os.access(ws_path_obj, os.W_OK))
@@ -1126,7 +1132,7 @@ def create_ui_app(
     async def toggle_offline_endpoint(req: OfflineToggleRequest) -> dict[str, Any]:
         """Toggle offline only mode with deliberate confirmation and Ollama auto-startup."""
         is_active = state_store.get("active_run_id") is not None
-        live_settings = Settings()
+        live_settings = _resolve_live_settings()
         ollama_mgr = OllamaRuntimeManager.get_instance()
 
         if req.offline_only:
@@ -1651,7 +1657,7 @@ def create_ui_app(
                 status_code=409,
                 detail=f"An agent run ('{state_store['active_run_id']}') is already active. Wait for completion or stop it first.",
             )
-        task_settings = Settings()
+        task_settings = _resolve_live_settings()
 
         # Ensure session exists in store immediately
         if req.session_id not in sessions_store:

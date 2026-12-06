@@ -50,7 +50,6 @@ artifacts/
 *.db
 *.sqlite
 *.sqlite3
-SampleTest*/
 *.bak
 
 # Local test workspace

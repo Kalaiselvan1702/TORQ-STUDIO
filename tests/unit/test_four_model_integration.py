@@ -277,6 +277,7 @@ async def test_model_gateway_qwen_request_identity() -> None:
     settings = Settings(
         groq_qwen_api_key="mock_qwen_key",
         allow_cloud_inference=True,
+        allow_cloud_code_context=True,
     )
     gateway = ModelGateway(settings)
 
@@ -412,6 +413,7 @@ def test_ui_api_task_dispatch_preserves_qwen_identity(tmp_path: Path) -> None:
     settings = Settings(
         groq_qwen_api_key="mock_qwen_key",
         allow_cloud_inference=True,
+        allow_cloud_code_context=True,
     )
     app = create_ui_app(workspace_root=str(tmp_path), settings=settings)
     client = TestClient(app, headers={"X-TORQ-Token": app.state.api_token})
@@ -530,6 +532,7 @@ async def test_agent_tool_execution_with_qwen(tmp_path: Path) -> None:
     settings = Settings(
         groq_qwen_api_key="mock_qwen_key",
         allow_cloud_inference=True,
+        allow_cloud_code_context=True,
     )
     gateway = ModelGateway(settings)
     registry = create_default_registry()
