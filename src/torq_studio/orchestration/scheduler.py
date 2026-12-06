@@ -131,6 +131,15 @@ class AgentScheduler:
             started_at=started_at,
         )
 
+        input_artifacts = [
+            {
+                "artifact_id": ci.metadata.get("artifact_id", ci.source_ref),
+                "version": ci.metadata.get("version"),
+                "artifact_type": ci.metadata.get("artifact_type"),
+            }
+            for ci in context_items
+            if ci.source_type == "artifact"
+        ]
         self._events.emit(
             workflow_id=item.workflow_id,
             project_id=project_id,
@@ -142,6 +151,8 @@ class AgentScheduler:
             safe_metadata={
                 "execution_id": execution_id,
                 "agent_id": item.assigned_agent_id,
+                "agent_version": agent.definition.version,
+                "input_artifacts": input_artifacts,
             },
             message=f"Dispatched agent '{item.assigned_agent_id}' for '{item.title}'",
         )
@@ -203,10 +214,17 @@ class AgentScheduler:
                 actor_id=result.agent_id,
                 safe_metadata={
                     "execution_id": result.execution_id,
+                    "agent_id": result.agent_id,
+                    "agent_version": agent.definition.version,
+                    "requested_provider": result.requested_provider,
+                    "requested_model": result.requested_model,
                     "actual_provider": result.actual_provider,
                     "actual_model": result.actual_model,
+                    "validation_status": result.validation_status.value,
+                    "duration_ms": result.duration_ms,
                     "iterations_used": result.iterations_used,
                     "tool_calls_used": result.tool_calls_used,
+                    "input_artifacts": input_artifacts,
                 },
                 message=f"Agent '{result.agent_id}' completed '{item.title}'",
             )
@@ -222,8 +240,17 @@ class AgentScheduler:
                 actor_id=result.agent_id,
                 safe_metadata={
                     "execution_id": result.execution_id,
+                    "agent_id": result.agent_id,
+                    "agent_version": agent.definition.version,
+                    "requested_provider": result.requested_provider,
+                    "requested_model": result.requested_model,
+                    "actual_provider": result.actual_provider,
+                    "actual_model": result.actual_model,
+                    "validation_status": result.validation_status.value,
+                    "duration_ms": result.duration_ms,
                     "status": result.status.value,
                     "error": err_msg,
+                    "input_artifacts": input_artifacts,
                 },
                 message=f"Agent '{result.agent_id}' failed '{item.title}': {err_msg}",
             )

@@ -117,6 +117,36 @@ class BaseAgent(ABC):
             repaired=repaired,
         )
 
+    def validate_domain_output(
+        self,
+        invocation: AgentInvocation,
+        parsed_data: dict[str, Any],
+    ) -> list[str]:
+        """Validate domain or cross-artefact invariants beyond schema syntax."""
+        return []
+
+    def _validate_with_domain_checks(
+        self,
+        invocation: AgentInvocation,
+        raw_output: str | None,
+        *,
+        repaired: bool = False,
+    ) -> ValidationResult:
+        val_res = self.validate_output(raw_output, repaired=repaired)
+        if val_res.valid and val_res.parsed_data is not None:
+            domain_errors = self.validate_domain_output(invocation, val_res.parsed_data)
+            if domain_errors:
+                return ValidationResult(
+                    status=ValidationStatus.INVALID,
+                    valid=False,
+                    errors=domain_errors,
+                    repair_attempted=repaired,
+                    repair_feedback=self.validator._build_repair_feedback(
+                        domain_errors, self.definition.output_schema
+                    ),
+                )
+        return val_res
+
     def handle_error(
         self,
         exc: Exception,
@@ -182,11 +212,21 @@ class BaseAgent(ABC):
         tracker = BudgetTracker(effective_budget)
         outcome: ExecutorOutcome | None = None
 
+        input_artifacts = [
+            item.source_ref
+            for item in invocation.context_items
+            if item.source_type == "artifact"
+        ]
         self.emitter.emit(
             invocation,
             EVENT_EXECUTION_STARTED,
             message=f"Agent '{self.definition.agent_id}' execution started",
-            data={"role": self.definition.role, "version": self.definition.version},
+            data={
+                "role": self.definition.role,
+                "agent_version": self.definition.version,
+                "version": self.definition.version,
+                "input_artifacts": input_artifacts,
+            },
         )
 
         def _finish(
@@ -298,15 +338,18 @@ class BaseAgent(ABC):
                 invocation,
                 EVENT_OUTPUT_VALIDATION_STARTED,
                 message="Validating agent structured output",
+                data={"agent_version": self.definition.version},
             )
-            val_res = self.validate_output(outcome.raw_output, repaired=False)
+            val_res = self._validate_with_domain_checks(
+                invocation, outcome.raw_output, repaired=False
+            )
 
             if not val_res.valid and tracker.budget.max_schema_repair_attempts > 0:
                 self.emitter.emit(
                     invocation,
                     EVENT_OUTPUT_VALIDATION_FAILED,
                     message="Initial output failed validation; attempting bounded repair",
-                    data={"errors": val_res.errors},
+                    data={"errors": val_res.errors, "agent_version": self.definition.version},
                 )
                 tracker.consume_repair()
                 repair_messages = [
@@ -325,12 +368,15 @@ class BaseAgent(ABC):
                     tracker,
                     cancellation_event=cancellation_event,
                 )
-                val_res = self.validate_output(outcome.raw_output, repaired=True)
+                val_res = self._validate_with_domain_checks(
+                    invocation, outcome.raw_output, repaired=True
+                )
                 if val_res.valid:
                     self.emitter.emit(
                         invocation,
                         EVENT_OUTPUT_REPAIRED,
                         message="Structured output repaired and validated",
+                        data={"agent_version": self.definition.version},
                     )
 
             if not val_res.valid:
@@ -338,7 +384,7 @@ class BaseAgent(ABC):
                     invocation,
                     EVENT_OUTPUT_VALIDATION_FAILED,
                     message="Structured output validation failed",
-                    data={"errors": val_res.errors},
+                    data={"errors": val_res.errors, "agent_version": self.definition.version},
                 )
                 details = [
                     AgentErrorDetail(
@@ -348,37 +394,58 @@ class BaseAgent(ABC):
                     )
                     for msg in val_res.errors
                 ]
-                self.emitter.emit(
-                    invocation,
-                    EVENT_EXECUTION_FAILED,
-                    message="Agent execution failed output validation",
-                    data={"status": AgentStatus.VALIDATION_FAILED.value},
-                )
-                return _finish(
+                result = _finish(
                     AgentStatus.VALIDATION_FAILED,
                     raw_output=outcome.raw_output,
                     validation_status=ValidationStatus.INVALID,
                     errors=details,
                 )
+                self.emitter.emit(
+                    invocation,
+                    EVENT_EXECUTION_FAILED,
+                    message="Agent execution failed output validation",
+                    data={
+                        "status": AgentStatus.VALIDATION_FAILED.value,
+                        "agent_version": self.definition.version,
+                        "validation_status": ValidationStatus.INVALID.value,
+                        "requested_provider": result.requested_provider,
+                        "requested_model": result.requested_model,
+                        "actual_provider": result.actual_provider,
+                        "actual_model": result.actual_model,
+                        "duration_ms": result.duration_ms,
+                    },
+                    provider=outcome.actual_provider,
+                    model=outcome.actual_model,
+                )
+                return result
 
-            self.emitter.emit(
-                invocation,
-                EVENT_EXECUTION_COMPLETED,
-                message=f"Agent '{self.definition.agent_id}' completed successfully",
-                data={
-                    "iterations_used": tracker.iterations_used,
-                    "tool_calls_used": tracker.tool_calls_used,
-                    "validation_status": val_res.status.value,
-                },
-                provider=outcome.actual_provider,
-                model=outcome.actual_model,
-            )
-            return _finish(
+            result = _finish(
                 AgentStatus.SUCCEEDED,
                 raw_output=outcome.raw_output,
                 validated_output=val_res.parsed_data,
                 validation_status=val_res.status,
             )
+            self.emitter.emit(
+                invocation,
+                EVENT_EXECUTION_COMPLETED,
+                message=f"Agent '{self.definition.agent_id}' completed successfully",
+                data={
+                    "agent_version": self.definition.version,
+                    "iterations_used": tracker.iterations_used,
+                    "tool_calls_used": tracker.tool_calls_used,
+                    "validation_status": val_res.status.value,
+                    "requested_provider": result.requested_provider,
+                    "requested_model": result.requested_model,
+                    "actual_provider": result.actual_provider,
+                    "actual_model": result.actual_model,
+                    "fallback_used": result.fallback_used,
+                    "duration_ms": result.duration_ms,
+                    "input_artifacts": input_artifacts,
+                },
+                provider=outcome.actual_provider,
+                model=outcome.actual_model,
+            )
+            return result
 
         except Exception as exc:
             status, detail = self.handle_error(exc)
@@ -387,17 +454,29 @@ class BaseAgent(ABC):
                 if status == AgentStatus.CANCELLED
                 else EVENT_EXECUTION_FAILED
             )
-            self.emitter.emit(
-                invocation,
-                terminal_evt,
-                message=detail.message,
-                data={"status": status.value, "code": detail.code},
-            )
-            return _finish(
+            result = _finish(
                 status,
                 raw_output=outcome.raw_output if outcome else None,
                 errors=[detail],
             )
+            self.emitter.emit(
+                invocation,
+                terminal_evt,
+                message=detail.message,
+                data={
+                    "status": status.value,
+                    "code": detail.code,
+                    "agent_version": self.definition.version,
+                    "duration_ms": result.duration_ms,
+                    "requested_provider": result.requested_provider,
+                    "requested_model": result.requested_model,
+                    "actual_provider": result.actual_provider,
+                    "actual_model": result.actual_model,
+                },
+                provider=result.actual_provider,
+                model=result.actual_model,
+            )
+            return result
 
 
 __all__ = ["BaseAgent"]

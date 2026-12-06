@@ -273,6 +273,14 @@ class WorkflowEngine:
                         title=f"{env.artifact_type} (v{env.version})",
                         content=env.content,
                         contains_code=False,
+                        metadata={
+                            "artifact_id": env.artifact_id,
+                            "version": str(env.version),
+                            "artifact_type": env.artifact_type,
+                            "approval_status": env.approval_status,
+                            "producer_agent_id": env.producer_agent_id,
+                            "content_hash": env.content_hash,
+                        },
                     )
                 )
 
@@ -287,6 +295,124 @@ class WorkflowEngine:
                 )
             )
         return items
+
+    def _hydrate_dispatch_work_item(
+        self,
+        run: WorkflowRun,
+        stage: WorkflowStage,
+        item: WorkItem,
+        *,
+        feedback: str | None = None,
+    ) -> WorkItem:
+        """Return an in-memory copy of ``item`` enriched with latest upstream artifact refs."""
+        dispatch_item = item.model_copy(deep=True)
+        upstream_ids: list[str] = list(stage.input_artifact_ids)
+        stages_by_id = {st.stage_id: st for st in self._store.get_stages(run.workflow_id)}
+        for dep_id in stage.depends_on:
+            dep_stage = stages_by_id.get(dep_id)
+            if dep_stage is not None:
+                upstream_ids.extend(dep_stage.output_artifact_ids)
+
+        seen: set[str] = set()
+        for art_id in upstream_ids:
+            if art_id in seen:
+                continue
+            seen.add(art_id)
+            env = self._artifact_store.get_artifact(art_id)
+            if env is None:
+                continue
+            ref_payload = {
+                "artifact_id": env.artifact_id,
+                "version": env.version,
+                "artifact_type": env.artifact_type,
+                "producer_agent_id": env.producer_agent_id,
+                "content_hash": env.content_hash,
+                "approval_status": env.approval_status,
+            }
+            if env.artifact_type == "requirements_specification":
+                try:
+                    parsed = json.loads(env.content)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    dispatch_item.input_payload["requirements_spec"] = parsed
+                    dispatch_item.input_payload["requirements_artifact_ref"] = ref_payload
+                    dispatch_item.input_payload["expected_requirements_version"] = env.version
+            elif env.artifact_type == "architecture_specification":
+                try:
+                    parsed = json.loads(env.content)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    dispatch_item.input_payload["architecture_spec"] = parsed
+                    dispatch_item.input_payload["architecture_artifact_ref"] = ref_payload
+                    dispatch_item.input_payload["expected_architecture_version"] = env.version
+
+        if stage.output_artifact_ids:
+            prev_env = self._artifact_store.get_artifact(stage.output_artifact_ids[-1])
+            if prev_env is not None:
+                dispatch_item.input_payload["previous_artifact_ref"] = {
+                    "artifact_id": prev_env.artifact_id,
+                    "version": prev_env.version,
+                    "artifact_type": prev_env.artifact_type,
+                    "producer_agent_id": prev_env.producer_agent_id,
+                    "content_hash": prev_env.content_hash,
+                    "approval_status": prev_env.approval_status,
+                }
+
+        if feedback:
+            dispatch_item.input_payload["revision_feedback"] = feedback
+
+        return dispatch_item
+
+    def _update_completion_readiness_metadata(self, run: WorkflowRun) -> None:
+        """Annotate ``initial_software_planning`` runs with honest Phase 5 readiness state."""
+        if run.metadata.get("workflow_template") != "initial_software_planning":
+            return
+
+        artifacts = self._artifact_store.list_artifacts(
+            workflow_id=run.workflow_id, latest_only=True
+        )
+        by_type = {env.artifact_type: env for env in artifacts}
+        approved_summary = {
+            atype: {
+                "artifact_id": env.artifact_id,
+                "version": env.version,
+                "approval_status": env.approval_status,
+                "producer_agent_id": env.producer_agent_id,
+            }
+            for atype, env in by_type.items()
+        }
+        run.metadata["approved_artifacts"] = approved_summary
+
+        req_env = by_type.get("requirements_specification")
+        arch_env = by_type.get("architecture_specification")
+        plan_env = by_type.get("engineering_plan")
+        all_approved = (
+            req_env is not None
+            and arch_env is not None
+            and plan_env is not None
+            and req_env.approval_status == ApprovalStatus.APPROVED.value
+            and arch_env.approval_status == ApprovalStatus.APPROVED.value
+            and plan_env.approval_status == ApprovalStatus.APPROVED.value
+        )
+
+        plan_ready = False
+        if plan_env is not None:
+            try:
+                plan_data = json.loads(plan_env.content)
+                readiness = plan_data.get("readiness_report") or {}
+                plan_ready = bool(readiness.get("ready_for_developer_execution", False))
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                plan_ready = False
+
+        phase_5_ready = bool(all_approved and plan_ready)
+        run.metadata["phase_5_ready"] = phase_5_ready
+        run.metadata["readiness_status"] = (
+            "ready_for_phase_5_development"
+            if phase_5_ready
+            else "blocked_unresolved_planning_items"
+        )
 
     def _persist_work_item_artifact(
         self,
@@ -338,6 +464,8 @@ class WorkflowEngine:
                 "artifact_id": env.artifact_id,
                 "version": env.version,
                 "artifact_type": env.artifact_type,
+                "producer_agent_id": env.producer_agent_id,
+                "validation_status": env.validation_status,
                 "content_hash": env.content_hash,
             },
             message=f"Stored artifact {env.artifact_id} v{env.version}",
@@ -420,6 +548,8 @@ class WorkflowEngine:
         for apr in self._approvals.get_approval_history(workflow_id):
             if apr.status == ApprovalStatus.CHANGES_REQUESTED and apr.feedback:
                 change_feedback[apr.stage_id] = apr.feedback
+            elif apr.status == ApprovalStatus.APPROVED:
+                change_feedback.pop(apr.stage_id, None)
 
         while True:
             if cancellation_event is not None and cancellation_event.is_set():
@@ -441,6 +571,7 @@ class WorkflowEngine:
             stages = self._store.get_stages(workflow_id)
             if all(st.status == StageStatus.SUCCEEDED for st in stages):
                 run.current_stage_id = None
+                self._update_completion_readiness_metadata(run)
                 return self._transition_run(
                     run,
                     WorkflowStatus.COMPLETED,
@@ -590,9 +721,15 @@ class WorkflowEngine:
                         event_type=EVENT_WORK_ITEM_STARTED,
                     )
 
+                dispatch_item = self._hydrate_dispatch_work_item(
+                    run,
+                    active_stage,
+                    next_item,
+                    feedback=change_feedback.get(active_stage.stage_id),
+                )
                 try:
                     exec_res = await self._scheduler.execute_work_item(
-                        next_item,
+                        dispatch_item,
                         project_id=project.project_id,
                         workspace_root=project.workspace_root,
                         stage_items=stage_items,
