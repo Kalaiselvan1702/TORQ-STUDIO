@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "torq-code"
+version = "0.1.0"
+description = "TORQ CODE — Local-first AI coding agent"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+
+dependencies = [
+    "pydantic>=2.0,<3.0",
+    "pydantic-settings>=2.0,<3.0",
+    "python-dotenv>=1.0,<2.0",
+    "typer>=0.12,<1.0",
+    "rich>=13.0,<14.0",
+    "google-genai>=1.0,<2.0",
+    "groq>=0.11,<1.0",
+    "httpx>=0.27,<1.0",
+    "structlog>=24.0,<27.0",
+    "fastapi>=0.110.0,<1.0",
+    "uvicorn>=0.28.0,<1.0",
+    "docker>=7.0,<8.0",
+    "watchdog>=4.0,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10.0",
+    "pytest-asyncio>=0.24,<2.0",
+    "ruff>=0.8,<1.0",
+    "mypy>=1.11,<2.0",
+    "respx>=0.21,<1.0",
+]
+
+[project.scripts]
+torq = "torq_code.cli.app:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/torq_code"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "C4", "SIM", "TCH"]
+ignore = ["S101"]  # Allow assert in tests
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
