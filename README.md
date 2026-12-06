@@ -1,136 +1,86 @@
 # TORQ STUDIO — Local-First Agentic Software Factory
 
-**TORQ STUDIO** (AIVER Mentorship Programme — Project 2) extends the single-agent coding foundation inherited from TORQ CODE into a modular, human-governed **Agentic Software Factory**.
+**TORQ STUDIO** (AIVER Mentorship Programme — Project 2) extends the single-agent coding foundation inherited from TORQ CODE into a reproducible, human-governed, local-first **Agentic Software Factory** with an integrated engineering Factory Workbench UI.
 
-> **Current Implementation Status (Phase 1 — Foundation & Identity):**  
-> Phase 0 (Foundation Audit & Safe Cleanup) and Phase 1 (Application Identity, `torq_studio` Package Foundation, Studio Configuration, CLI Entrypoints, and Storage Path Foundation) are implemented.  
-> **Transparency Note:** The multi-agent runtime (`BaseAgent`, `AgentRegistry`), `FactoryOrchestrator`, SQLite workflow/artifact schema (`~/.torq/studio.db`), the 8 specialist SDLC agents, controlled parallelism, and the Factory Workbench UI views are **planned for Phases 2–9** and are **not yet implemented**. All inherited single-agent capabilities (`Ask` / `Plan` / `Agent` modes, multi-provider gateway, Docker sandbox, snapshot staging, and Web Dashboard) are live and operational.
+**Current Status:** Phases 0–10 Complete (`torq-studio` v0.1.0, branch `studio/development`).
 
 ---
 
-## Project 2 Objective & Vision
+## Core Architecture & Capabilities
 
-TORQ STUDIO coordinates specialized AI agents through a deterministic orchestration framework to move software projects (both greenfield briefs and existing repositories) across the Software Development Lifecycle:
+TORQ STUDIO coordinates **8 structured specialist agents** through a deterministic workflow engine, immutable artifact persistence, human approval gates, isolated Docker validation sandboxes, and controlled multi-agent Git worktree parallelism:
 
-1. **Requirements Analysis** (`RequirementsAnalystAgent` — planned Phase 4)
-2. **Solution Architecture** (`SolutionArchitectAgent` — planned Phase 4)
-3. **Engineering Planning** (`EngineeringPlannerAgent` — planned Phase 4)
-4. **Software Development** (`DeveloperAgent` — planned Phase 5)
-5. **Code Review** (`CodeReviewerAgent` — planned Phase 6)
-6. **Quality Assurance & Testing** (`QAEngineerAgent` — planned Phase 6)
-7. **Debugging & Defect Resolution** (`DebuggerAgent` — planned Phase 6)
-8. **Documentation & Final Delivery** (`DocumentationAgent` — planned Phases 6–7)
-
-Agents will collaborate via structured, versioned artifacts and human-in-the-loop approval gates rather than unrestricted chat history sharing.
+1. **Requirements Analyst** (`requirements_analyst`) -> `RequirementsSpecification`
+2. **Solution Architect** (`solution_architect`) -> `ArchitectureSpecification`
+3. **Engineering Planner** (`engineering_planner`) -> `EngineeringPlan` (DAG validated)
+4. **Developer Agent** (`developer_agent`) -> `DeveloperChangeProposal` -> `PatchValidator` -> `ChangeManager` -> `SnapshotManager` -> `DockerSandboxManager`
+5. **Code Reviewer** (`code_reviewer`) -> `CodeReviewReport`
+6. **QA / Test Engineer** (`qa_test_engineer`) -> `QATestProposal` + live Docker sandbox execution (`QATestExecutionReport`)
+7. **Debugger Agent** (`debugger_agent`) -> `DebuggingReport` (conditional remediation routing)
+8. **Documentation Agent** (`documentation_agent`) -> `DocumentationPackage` + `FinalDeliveryReport`
 
 ---
 
-## Current Architecture & Package Layout
+## Package Structure
 
-TORQ STUDIO uses a dual-package modular monolith layout inside `src/`:
-
-| Package | Status | Responsibility |
-|---|---|---|
-| `src/torq_studio/` | **Active (Phase 1)** | Studio package identity (`__init__.py`), typed `StudioSettings` & validated storage paths (`config.py`), structured `StudioError` hierarchy (`errors.py`), secret-redacting logging (`logging.py`), and `torq-studio` CLI (`cli.py`). |
-| `src/torq_code/` | **Active (Inherited Infrastructure)** | `ModelGateway` & `ModelRegistry` (`gateway/`), Gemini/Groq/Ollama providers (`providers/`), 17-tool `ToolRegistry` (`tools/`), ephemeral `DockerSandboxManager` (`execution/`), path confinement & Manifest v2 snapshots (`workspace/`), FastAPI + SSE dashboard (`ui/`), legacy `AgentController` (`agent/`), and `torq` compatibility CLI (`cli/`). |
-
-### Planned Storage Separation
-- **Inherited Session DB:** `~/.torq/sessions.db` (single-agent chat history)
-- **Studio Factory DB (path configured; schema in Phase 3):** `~/.torq/studio.db`
-- **Workspace Exported Artifacts (path validated; writers in Phases 3–7):** `<workspace>/.torq/artifacts/<workflow_id>/`
-
----
-
-## Technology Stack
-
-- **Runtime & Configuration:** Python `>=3.11` (verified on `3.13.12`), Pydantic v2, `pydantic-settings`, `python-dotenv`, `structlog` / stdlib logging, Hatchling.
-- **API & UI:** FastAPI, Uvicorn, Server-Sent Events (SSE), Typer, Rich, and vendored offline UI assets (Tailwind CSS, DOMPurify, Marked, Highlight.js, FontAwesome).
-- **Inference Gateways:** Google Gemini (`google-genai`), Groq (`groq`), and local zero-egress Ollama (`httpx` + `OllamaRuntimeManager`).
-- **Isolation & Testing:** Docker (`torq-sandbox:latest`), SQLite WAL mode, `watchdog`, `pytest`, `pytest-asyncio`, `respx`, `ruff`, `mypy`.
+| Package | Responsibility |
+|---|---|
+| `src/torq_studio/runtime/` | `BaseAgent`, `AgentRegistry`, `AgentExecutor`, `ToolAuthorizer`, `ExecutionBudget`, `AgentContextBuilder`, `OutputValidator` |
+| `src/torq_studio/agents/` | Production specialist agents (`requirements_analyst`, `solution_architect`, `engineering_planner`, `developer_agent`, `code_reviewer`, `qa_test_engineer`, `debugger_agent`, `documentation_agent`) |
+| `src/torq_studio/orchestration/` | `FactoryOrchestrator`, `WorkflowEngine`, `WorkflowStateMachine`, `ApprovalManager`, `TaskDependencyResolver`, `RecoveryManager`, `WorkflowEventBus` |
+| `src/torq_studio/persistence/` | WAL SQLite `FactoryStore` (`~/.torq/studio.db`, Schema v2) & SHA-256 versioned `ArtifactStore` |
+| `src/torq_studio/development/` | `WorkspacePolicy`, `PathGuard`, `WorkspaceReader`, `PatchValidator`, `ChangeManager`, `CommandPolicy`, `SandboxRunner`, `DeveloperExecutionManager`, `WorktreeManager`, `FileOwnershipManager`, `ConflictDetector`, `MergeCoordinator` |
+| `src/torq_studio/quality/` | `ReviewManager`, `QAManager`, `DebuggingManager`, `RemediationManager`, `DocumentationManager`, `QualityWorkflowCoordinator`, `FullSDLCFactory` composition |
+| `src/torq_studio/concurrency/` | `ConcurrencyController`, `ConcurrencyPolicy`, `ResourceManager`, `ExecutionLeaseManager`, `WorkerHeartbeatRunner`, `BoundedExecutionPool`, `DependencyAwareParallelScheduler`, `ConcurrencyRecoveryService` |
+| `src/torq_studio/workflows/` | `FullSDLCFactoryService`, `ArtifactLineageService`, failure classification, `full_sdlc_v1` workflow contracts |
+| `src/torq_studio/ui/` | `/api/studio/*` FastAPI router, `StudioWorkbenchService`, SSE `/api/studio/events/stream`, offline Factory Workbench HTML/CSS/JS assets (`/studio-assets/*`) |
+| `src/torq_code/` | Inherited `ModelGateway` (Gemini/Groq/Ollama), `ToolRegistry`, `DockerSandboxManager`, `WorkspaceSnapshotManager`, `local_api_security_middleware`, Ask/Plan/Agent chat UI, and `torq` compatibility CLI |
 
 ---
 
-## Setup & Local Development
-
-### Prerequisites
-- Python `>=3.11`
-- Docker Desktop / Engine (required for isolated `run_pytest` and `run_python_compile` sandbox validation)
-- Node.js (optional, for frontend JS syntax check `node --check`)
-- Ollama (optional, for offline local inference)
-
-### Installation
+## Quick Start (Windows / Python >= 3.11)
 
 ```powershell
 # 1. Create and activate virtual environment
 python -m venv .venv
 .\.venv\Scripts\activate
 
-# 2. Install TORQ STUDIO in editable mode with dev dependencies
+# 2. Install TORQ STUDIO
 pip install -e ".[dev]"
 
-# 3. Verify Studio CLI and environment readiness
-torq-studio --version
+# 3. Build hardened Docker sandbox image (requires Docker Desktop)
+docker build -f docker/sandbox.Dockerfile -t torq-sandbox:latest .
+
+# 4. Run system diagnostics (no paid external API calls made)
 torq-studio doctor
-```
 
-Legacy single-agent CLI compatibility (`torq --help`, `torq run`, `torq ask`, `torq plan`, `torq chat`, `torq ui`) remains fully functional during the migration.
-
-### Environment Configuration
-
-Copy `.env.example` to `.env` in your project or workspace root (`torq-studio init <path>`). All cloud inference flags default to secure local-only values:
-
-```env
-ALLOW_CLOUD_INFERENCE=false
-ALLOW_CLOUD_CODE_CONTEXT=false
-ALLOW_PAID_PROVIDERS=false
-MAX_CONCURRENT_DEVELOPERS=1
-```
-
-API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `GROQ_QWEN_API_KEY`) stay strictly backend-side, are marked `repr=False`, are masked in `config` / `/api/status`, and are scrubbed before persistence or logging.
-
----
-
-## Running Dashboard & Tests
-
-```powershell
-# Launch the TORQ STUDIO Web Dashboard
+# 5. Launch the Factory Workbench UI
 torq-studio ui --workspace path\to\project --port 8000 --open
-
-# Run unit & integration tests (start Docker Desktop first for E2E sandbox tests)
-pytest tests/unit tests/integration -v --tb=short
-
-# Static & packaging verification
-python -m compileall -q src tests
-ruff check src/torq_studio tests/unit/test_phase1_studio_foundation.py
-mypy src/torq_studio
-pip check
 ```
 
----
-
-## Security Model
-
-- **Workspace Confinement:** Canonical path checks reject `..` traversal, Windows drive/UNC/ADS escapes, symlinks, NTFS junctions, and secret files (`.env*`, `.pem`, `.key`, `.ssh/`).
-- **Snapshot Isolation:** Workspace mutations run under `.torq/snapshots/<run_id>/` until explicitly approved.
-- **Hardened Docker Sandbox:** Ephemeral `torq-sandbox:latest` runs with `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, UID `1000:1000`, and memory/CPU/PID limits. Host fallback execution of untrusted code is strictly blocked.
-- **Dashboard Security:** Localhost origin checks, per-session cryptographic `X-TORQ-Token` & `HttpOnly; SameSite=Strict` cookies, security headers, and zero external CDNs.
+Legacy single-agent CLI compatibility (`torq --help`, `torq run`, `torq ask`, `torq plan`, `torq chat`, `torq ui`) remains intact.
 
 ---
 
-## 11-Phase Development Roadmap
+## Security Highlights
 
-| Phase | Scope | Status |
-|---|---|---|
-| **0** | Foundation Audit, Project 1 Archiving, Fixtures & Baseline Fix | **Complete** |
-| **1** | TORQ STUDIO Identity, `src/torq_studio/` Foundation, Packaging & CLI | **Complete** |
-| **2** | Agent Runtime (`BaseAgent`, `AgentRegistry`, Permission Profiles & Contracts) | Planned |
-| **3** | Factory Orchestrator, Workflow State Machine & `~/.torq/studio.db` Persistence | Planned |
-| **4** | Requirements, Architecture & Planning Specialist Agents | Planned |
-| **5** | Developer Agent & Safe Task-Scoped Workspace Execution | Planned |
-| **6** | Code Reviewer, QA Engineer, Debugger & Documentation Agents | Planned |
-| **7** | End-to-End Sequential SDLC Integration | Planned |
-| **8** | Controlled Multi-Agent Parallelism & File Ownership | Planned |
-| **9** | Factory Workbench UI/UX Transformation | Planned |
-| **10** | Hardening, E2E Verification & Project 2 Submission | Planned |
+- **Strict Agent Read-Only Boundaries:** All 8 LLM specialist agents run with read-only workspace inspection profiles (`read_only=True`, `allow_validation_tools=False`). Host writes and command executions are exclusively gated by `PathGuard`, `PatchValidator`, `ChangeManager`, `CommandPolicy`, and `SandboxRunner`.
+- **Hardened Disposable Docker Sandbox:** `torq-sandbox:latest` enforces `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user 1000:1000`, memory/CPU/PID bounds, and explicit environment allowlisting with zero `.env`/`.git` snapshot copies or host Docker socket mounts.
+- **Git Worktree Parallel Isolation:** Concurrent tasks run in isolated worktrees under `~/.torq/worktrees/` guarded by monotonic lease fencing tokens and conservative `ConflictDetector` checks—multiple agents never share one writable project directory.
+- **UI & API Protection:** `local_api_security_middleware` enforces trusted localhost `Host`/`Origin` checks, `X-TORQ-Token` authentication, DOMPurify HTML sanitization, scrubbed JSON errors, and zero external CDNs.
+
+---
+
+## Submission Documentation (`docs/submission/`)
+
+- [Project Overview](docs/submission/PROJECT_OVERVIEW.md)
+- [System Architecture](docs/submission/SYSTEM_ARCHITECTURE.md)
+- [Installation & Setup Guide](docs/submission/INSTALLATION_AND_SETUP.md)
+- [User Guide](docs/submission/USER_GUIDE.md)
+- [Technical Report](docs/submission/TECHNICAL_REPORT.md)
+- [Test & Verification Report](docs/submission/TEST_AND_VERIFICATION_REPORT.md)
+- [Demonstration Script](docs/submission/DEMONSTRATION_SCRIPT.md)
+- [Known Limitations](docs/submission/KNOWN_LIMITATIONS.md)
+- [Release Notes](RELEASE_NOTES.md) & [Phase 10 Hardening Report](docs/studio/PHASE_10_IMPLEMENTATION_REPORT.md)
 
 Historical Project 1 documentation is preserved under `docs/archive/project1/`.

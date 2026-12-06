@@ -70,8 +70,12 @@ def main(
 
 
 @app.command()
-def doctor() -> None:
-    """Check TORQ STUDIO runtime, configuration, storage paths, providers, and Docker."""
+def doctor(
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Check TORQ STUDIO runtime, configuration, DB, UI assets, providers, and Docker."""
+    import sqlite3
+
     console.print(
         Panel(
             f"[bold cyan]{__app_name__}[/] v{__version__} — System Check",
@@ -79,22 +83,113 @@ def doctor() -> None:
         )
     )
 
+    has_failed = False
+
+    def _emit_status(level: str, text: str) -> None:
+        nonlocal has_failed
+        if level == "HEALTHY":
+            console.print(f"{ICON_OK} [green][HEALTHY][/] {text}")
+        elif level == "WARNING":
+            console.print(f"{ICON_WARN} [yellow][WARNING][/] {text}")
+        elif level == "UNAVAILABLE":
+            console.print(f"{ICON_WARN} [dim][UNAVAILABLE][/] {text}")
+        else:
+            has_failed = True
+            console.print(f"{ICON_FAIL} [red][FAILED][/] {text}")
+
     try:
-        settings = StudioSettings()
+        settings = (
+            StudioSettings(studio_db_path=Path(db_path).expanduser().resolve())
+            if db_path is not None
+            else StudioSettings()
+        )
         configure_studio_logging(level=settings.studio_log_level)
-        console.print(f"{ICON_OK} Studio configuration loaded")
+        _emit_status("HEALTHY", "Studio configuration loaded")
     except Exception as exc:
-        console.print(f"{ICON_FAIL} Configuration error: {exc}")
+        _emit_status("FAILED", f"Configuration error: {exc}")
         raise typer.Exit(1) from exc
 
-    console.print(f"{ICON_OK} Python {sys.version.split()[0]}")
-    console.print(f"{ICON_OK} Studio DB path configured: {settings.resolve_studio_db_path()}")
-    console.print(
-        f"{ICON_OK} Artifact export subpath: {settings.artifact_storage_relpath} "
-        f"(concurrency={settings.max_concurrent_developers})"
-    )
+    _emit_status("HEALTHY", f"TORQ STUDIO v{__version__} on Python {sys.version.split()[0]}")
 
-    table = Table(title="Provider Status", box=box.SIMPLE)
+    resolved_db = settings.resolve_studio_db_path(create_parent=False)
+    from torq_studio.persistence.factory_store import SCHEMA_VERSION
+
+    if resolved_db.exists():
+        try:
+            conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True, timeout=3.0)
+            try:
+                ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+                ic_val = str(ic_row[0]) if ic_row else "unknown"
+                has_mig = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                ).fetchone()
+                schema_ver = 0
+                if has_mig:
+                    v_row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+                    schema_ver = int(v_row[0]) if v_row and v_row[0] is not None else 0
+            finally:
+                conn.close()
+
+            if ic_val.lower() != "ok":
+                _emit_status(
+                    "FAILED",
+                    f"Studio DB integrity check failed ({resolved_db}): {ic_val}",
+                )
+            elif schema_ver < SCHEMA_VERSION:
+                _emit_status(
+                    "WARNING",
+                    f"Studio DB at {resolved_db} schema v{schema_ver} "
+                    f"(pending migration to v{SCHEMA_VERSION})",
+                )
+            else:
+                _emit_status(
+                    "HEALTHY",
+                    f"Studio DB {resolved_db} "
+                    f"(schema v{schema_ver}/{SCHEMA_VERSION}, integrity={ic_val})",
+                )
+        except Exception as exc:
+            _emit_status("FAILED", f"Studio DB unreadable ({resolved_db}): {exc}")
+    else:
+        _emit_status(
+            "UNAVAILABLE",
+            f"Studio DB not initialized yet at {resolved_db} "
+            f"(auto-created on first run, target schema v{SCHEMA_VERSION})",
+        )
+
+    # Workspace safety & concurrency invariants
+    try:
+        wt_dir = settings.resolve_studio_worktrees_dir(create=False)
+        _emit_status(
+            "HEALTHY",
+            f"Workspace safety: artifact subpath={settings.artifact_storage_relpath}, "
+            f"worktrees={wt_dir}, concurrency_enabled={settings.concurrency_enabled} "
+            f"(dev_cap={settings.max_concurrent_developers}, "
+            f"agent_cap={settings.max_concurrent_agents})",
+        )
+    except Exception as exc:
+        _emit_status("FAILED", f"Workspace safety configuration invalid: {exc}")
+
+    # Local offline UI assets verification
+    code_ui_dir = Path(__file__).resolve().parent.parent / "torq_code" / "ui"
+    studio_ui_dir = Path(__file__).resolve().parent / "ui" / "static"
+    required_assets = [
+        code_ui_dir / "index.html",
+        code_ui_dir / "static" / "vendor" / "tailwind.min.css",
+        code_ui_dir / "static" / "vendor" / "purify.min.js",
+        code_ui_dir / "static" / "vendor" / "marked.min.js",
+        studio_ui_dir / "workbench.css",
+        studio_ui_dir / "workbench_app.js",
+    ]
+    missing_assets = [p.name for p in required_assets if not p.is_file()]
+    if missing_assets:
+        _emit_status("WARNING", f"UI static assets incomplete (missing: {missing_assets})")
+    else:
+        _emit_status(
+            "HEALTHY",
+            f"UI static assets verified ({len(required_assets)} core offline bundles present)",
+        )
+
+    table = Table(title="Provider Status (no external paid API probes)", box=box.SIMPLE)
     table.add_column("Provider", style="bold")
     table.add_column("Model")
     table.add_column("Configured")
@@ -118,29 +213,37 @@ def doctor() -> None:
         configured = settings.is_provider_configured(provider)
         if provider == ProviderName.GEMINI:
             model = settings.gemini_model
-            status = "[green]configured[/]" if configured else "[dim]not configured[/]"
+            status = (
+                "[green]HEALTHY (configured)[/]"
+                if configured
+                else "[dim]UNAVAILABLE (not configured)[/]"
+            )
         elif provider == ProviderName.GROQ:
             model = settings.groq_model
-            status = "[green]configured[/]" if configured else "[dim]not configured[/]"
+            status = (
+                "[green]HEALTHY (configured)[/]"
+                if configured
+                else "[dim]UNAVAILABLE (not configured)[/]"
+            )
         else:
             model = settings.ollama_model
             if ollama_reachable and ollama_has_model:
-                status = f"[green]operational ({model})[/]"
+                status = f"[green]HEALTHY ({model})[/]"
             elif ollama_reachable:
-                status = f"[yellow]reachable (model '{model}' missing)[/]"
+                status = f"[yellow]WARNING (model '{model}' missing)[/]"
             elif ollama_exe:
-                status = "[yellow]offline (auto-starts with 'torq-studio ui')[/]"
+                status = "[yellow]WARNING (offline; auto-starts with 'torq-studio ui')[/]"
             else:
-                status = "[dim]not installed[/]"
+                status = "[dim]UNAVAILABLE (not installed)[/]"
 
         table.add_row(provider.value, model, "yes" if configured else "no", status)
 
     console.print(table)
 
     if settings.allow_cloud_inference:
-        console.print("  Cloud inference: [yellow]enabled[/]")
+        _emit_status("WARNING", "Cloud inference enabled (ALLOW_CLOUD_INFERENCE=true)")
     else:
-        console.print("  Cloud inference: [green]disabled[/] (local-only mode)")
+        _emit_status("HEALTHY", "Cloud inference disabled (local-only privacy default)")
 
     try:
         health = asyncio.run(DockerHealthManager.get_instance().check_health(force_refresh=True))
@@ -150,11 +253,16 @@ def doctor() -> None:
     if health.get("available"):
         ver = health.get("engine_version") or "ready"
         img = health.get("image")
-        console.print(f"{ICON_OK} Docker Sandbox ready — image '{img}' on Engine {ver}")
+        _emit_status("HEALTHY", f"Docker Sandbox ready — image '{img}' on Engine {ver}")
+    elif health.get("running") and health.get("status") == "image_missing":
+        _emit_status("WARNING", f"Docker running, sandbox image missing: {health.get('message')}")
     else:
-        console.print(f"{ICON_WARN} Docker Sandbox unavailable: {health.get('message')}")
+        _emit_status("UNAVAILABLE", f"Docker Sandbox unavailable: {health.get('message')}")
 
     console.print()
+    if has_failed:
+        console.print("[bold red]Doctor check detected FAILED subsystem(s).[/]")
+        raise typer.Exit(1)
     console.print("[bold green]Doctor check complete.[/]")
 
 

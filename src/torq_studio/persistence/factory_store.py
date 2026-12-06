@@ -464,6 +464,22 @@ class FactoryStore:
         try:
             self._run_migrations()
         except sqlite3.DatabaseError as exc:
+            msg = str(exc).lower()
+            is_corrupt = any(
+                hint in msg
+                for hint in (
+                    "not a database",
+                    "malformed",
+                    "corrupt",
+                    "file is encrypted",
+                    "disk image",
+                )
+            )
+            if not is_corrupt:
+                raise StudioError(
+                    f"Studio SQLite migration failed (transaction rolled back cleanly): {exc}",
+                    safe_detail="database migration failed",
+                ) from exc
             logger.warning(
                 "Corrupt Studio SQLite DB %s (%s) — backing up and recreating.",
                 self.db_path,
@@ -2494,6 +2510,52 @@ class FactoryStore:
                     "SELECT * FROM resource_reservations ORDER BY acquired_at ASC"
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def check_integrity(self) -> tuple[bool, str]:
+        """Run SQLite ``PRAGMA integrity_check`` safely inside a read transaction."""
+        with self.read_connection() as conn:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            result = str(row[0]) if row is not None else "unknown"
+            return (result.lower() == "ok", result)
+
+    def create_consistent_backup(self, destination: Path) -> Path:
+        """Create a consistent WAL-safe SQLite backup copy and verify its integrity."""
+        dest = Path(destination).expanduser().resolve()
+        if dest == self.db_path:
+            raise StudioError(
+                "Backup destination must differ from the active database path.",
+                safe_detail="invalid backup destination",
+            )
+        if dest.is_symlink():
+            raise StudioError(
+                "Backup destination cannot be a symlink.",
+                safe_detail="symlink backup destination rejected",
+            )
+        if dest.exists() and dest.is_dir():
+            raise StudioError(
+                "Backup destination must be a file path, not a directory.",
+                safe_detail="directory backup destination rejected",
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.with_name(f".{dest.name}.tmp")
+        if tmp_dest.exists():
+            tmp_dest.unlink()
+
+        with (
+            self._lock,
+            closing(self._connect()) as src_conn,
+            closing(sqlite3.connect(str(tmp_dest), timeout=10.0)) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+            row = dst_conn.execute("PRAGMA integrity_check").fetchone()
+            integrity = str(row[0]) if row is not None else "unknown"
+            if integrity.lower() != "ok":
+                raise StudioError(
+                    f"Backup integrity verification failed: {integrity}",
+                    safe_detail="backup integrity failed",
+                )
+        tmp_dest.replace(dest)
+        return dest
 
 
 __all__ = [
