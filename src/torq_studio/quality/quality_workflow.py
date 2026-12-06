@@ -453,6 +453,7 @@ class QualityWorkflowCoordinator:
         self.scheduler = scheduler
         self.event_bus = event_bus
         self.developer_manager = developer_manager
+        self.allow_studio_repo_root = allow_studio_repo_root
         self.max_review_cycles = max_review_cycles
         self.max_qa_remediation_cycles = max_qa_remediation_cycles
 
@@ -1183,6 +1184,37 @@ class QualityWorkflowCoordinator:
         run.metadata["final_delivery_artifact_id"] = deliv_env.artifact_id
         run.metadata["delivery_ready"] = delivery.delivery_ready
         run.metadata["handoff_status"] = "delivered" if delivery.delivery_ready else "blocked"
+
+        if run.metadata.get("workflow_template") == "full_sdlc":
+            from torq_studio.workflows.composition import WorkflowCompositionService
+
+            comp = WorkflowCompositionService(
+                store=self.store,
+                artifact_store=self.artifact_store,
+                approval_manager=self.approvals,
+                event_bus=self.event_bus,
+                allow_studio_repo_root=self.allow_studio_repo_root,
+                max_review_cycles=self.max_review_cycles,
+                max_qa_remediation_cycles=self.max_qa_remediation_cycles,
+            )
+            full_report = comp.build_full_delivery_report(run, quality_report=delivery)
+            full_env = self.artifact_store.create_artifact(
+                project_id=project.project_id,
+                workflow_id=run.workflow_id,
+                stage_id=stage.stage_id,
+                artifact_type="full_sdlc_delivery_report",
+                producer_agent_id="workflow_composition_service",
+                content=json.dumps(full_report.model_dump(mode="json"), indent=2, sort_keys=True),
+                content_format="json",
+                validation_status="valid",
+                metadata={"final_status": full_report.final_status.value},
+            )
+            if full_env.artifact_id not in stage.output_artifact_ids:
+                stage.output_artifact_ids.append(full_env.artifact_id)
+                self.store.update_stage(stage)
+            run.metadata["full_sdlc_delivery_artifact_id"] = full_env.artifact_id
+            run.metadata["full_delivery_status"] = full_report.final_status.value
+
         self.store.update_workflow_run(run)
 
         self.event_bus.emit(
@@ -1280,6 +1312,18 @@ def compose_full_sdlc_factory(
         max_review_cycles=max_review_cycles,
         max_qa_remediation_cycles=max_qa_remediation_cycles,
     )
+    from torq_studio.workflows.composition import WorkflowCompositionService
+
+    composition_service = WorkflowCompositionService(
+        store=store,
+        artifact_store=artifact_store,
+        approval_manager=approvals,
+        event_bus=event_bus,
+        allow_studio_repo_root=allow_studio_repo_root,
+        max_correction_cycles=max_correction_cycles,
+        max_review_cycles=max_review_cycles,
+        max_qa_remediation_cycles=max_qa_remediation_cycles,
+    )
     engine = WorkflowEngine(
         store,
         artifact_store,
@@ -1288,6 +1332,7 @@ def compose_full_sdlc_factory(
         event_bus,
         developer_manager=dev_mgr,
         quality_coordinator=quality_coord,
+        composition_service=composition_service,
     )
     recovery = RecoveryManager(store, approvals, event_bus)
     return FactoryOrchestrator(

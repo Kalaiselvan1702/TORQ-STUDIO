@@ -8,8 +8,11 @@ dashboard while delegating core execution services to inherited modules.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from contextlib import suppress
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 from rich import box
@@ -22,6 +25,9 @@ from torq_code.providers.ollama_runtime import OllamaRuntimeManager
 from torq_studio import __app_name__, __app_tagline__, __version__
 from torq_studio.config import ProviderName, StudioSettings
 from torq_studio.logging import configure_studio_logging
+
+if TYPE_CHECKING:
+    from torq_studio.workflows.service import FullSDLCFactoryService
 
 if sys.platform == "win32":
     for _stream in (sys.stdout, sys.stderr):
@@ -189,6 +195,238 @@ def init(
     from torq_code.cli import init as legacy_init
 
     legacy_init(path=path)
+
+
+workflow_app = typer.Typer(
+    name="workflow",
+    help="Inspect and control TORQ STUDIO Full SDLC workflows.",
+)
+app.add_typer(workflow_app, name="workflow")
+
+
+def _build_workflow_service(db_path: str | None = None) -> FullSDLCFactoryService:
+    from torq_studio.quality.quality_workflow import compose_full_sdlc_factory
+    from torq_studio.workflows.service import FullSDLCFactoryService
+
+    settings = (
+        StudioSettings(studio_db_path=Path(db_path))
+        if db_path is not None
+        else StudioSettings()
+    )
+    orchestrator = compose_full_sdlc_factory(settings=settings)
+    return FullSDLCFactoryService(orchestrator)
+
+
+@workflow_app.command(name="status")
+def workflow_status(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON status payload"),
+) -> None:
+    """Display consolidated SDLC workflow status."""
+    svc = _build_workflow_service(db_path)
+    status = svc.get_workflow_status(workflow_id)
+    if as_json:
+        typer.echo(json.dumps(status, indent=2, default=str))
+        return
+    table = Table(title=f"Workflow {workflow_id} ({status['status']})", box=box.SIMPLE)
+    table.add_column("Seq", style="bold")
+    table.add_column("Stage")
+    table.add_column("Status")
+    table.add_column("Retries")
+    for st in status["stages"]:
+        table.add_row(str(st["sequence"]), st["stage_id"], st["status"], str(st["retry_count"]))
+    console.print(table)
+
+
+@workflow_app.command(name="events")
+def workflow_events(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """List redacted workflow audit events."""
+    svc = _build_workflow_service(db_path)
+    events = svc.get_events(workflow_id)
+    typer.echo(json.dumps([ev.model_dump(mode="json") for ev in events], indent=2))
+
+
+@workflow_app.command(name="artifacts")
+def workflow_artifacts(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    latest_only: bool = typer.Option(False, "--latest", help="Only list latest versions"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """List verified immutable artifacts for a workflow."""
+    svc = _build_workflow_service(db_path)
+    artifacts = svc.list_artifacts(workflow_id, latest_only=latest_only)
+    typer.echo(
+        json.dumps(
+            [
+                {
+                    "artifact_id": a.artifact_id,
+                    "version": a.version,
+                    "artifact_type": a.artifact_type,
+                    "stage_id": a.stage_id,
+                    "approval_status": a.approval_status,
+                    "content_hash": a.content_hash,
+                }
+                for a in artifacts
+            ],
+            indent=2,
+        )
+    )
+
+
+@workflow_app.command(name="lineage")
+def workflow_lineage(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Display full immutable artifact provenance graph."""
+    svc = _build_workflow_service(db_path)
+    report = svc.get_lineage(workflow_id)
+    typer.echo(json.dumps(report.model_dump(mode="json"), indent=2))
+
+
+@workflow_app.command(name="approvals")
+def workflow_approvals(
+    workflow_id: str | None = typer.Option(None, "--workflow-id", help="Filter by workflow"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """List pending human approval gates."""
+    svc = _build_workflow_service(db_path)
+    pending = svc.list_pending_approvals(workflow_id=workflow_id)
+    typer.echo(json.dumps([p.model_dump(mode="json") for p in pending], indent=2))
+
+
+@workflow_app.command(name="approve")
+def workflow_approve(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    approval_id: str | None = typer.Option(None, "--approval-id", help="Approval ID"),
+    stage_id: str | None = typer.Option(None, "--stage-id", help="Stage ID"),
+    actor_id: str = typer.Option("user", "--actor", help="Approver actor ID"),
+    feedback: str | None = typer.Option(None, "--feedback", help="Optional feedback"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Approve a pending stage gate."""
+    svc = _build_workflow_service(db_path)
+    apr, run = svc.approve_stage(
+        workflow_id,
+        approval_id=approval_id,
+        stage_id=stage_id,
+        actor_id=actor_id,
+        feedback=feedback,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "approval_id": apr.approval_id,
+                "status": apr.status.value,
+                "workflow_status": run.status.value,
+            },
+            indent=2,
+        )
+    )
+
+
+@workflow_app.command(name="reject")
+def workflow_reject(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    approval_id: str | None = typer.Option(None, "--approval-id", help="Approval ID"),
+    stage_id: str | None = typer.Option(None, "--stage-id", help="Stage ID"),
+    actor_id: str = typer.Option("user", "--actor", help="Approver actor ID"),
+    feedback: str | None = typer.Option(None, "--feedback", help="Rejection reason"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Reject a pending stage gate and block downstream execution."""
+    svc = _build_workflow_service(db_path)
+    apr, run = svc.reject_stage(
+        workflow_id,
+        approval_id=approval_id,
+        stage_id=stage_id,
+        actor_id=actor_id,
+        feedback=feedback,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "approval_id": apr.approval_id,
+                "status": apr.status.value,
+                "workflow_status": run.status.value,
+            },
+            indent=2,
+        )
+    )
+
+
+@workflow_app.command(name="request-changes")
+def workflow_request_changes(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    feedback: str = typer.Option(..., "--feedback", help="Required revision feedback"),
+    approval_id: str | None = typer.Option(None, "--approval-id", help="Approval ID"),
+    stage_id: str | None = typer.Option(None, "--stage-id", help="Stage ID"),
+    actor_id: str = typer.Option("user", "--actor", help="Reviewer actor ID"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Request revisions on a pending stage approval gate."""
+    svc = _build_workflow_service(db_path)
+    apr, run = svc.request_stage_changes(
+        workflow_id,
+        feedback=feedback,
+        approval_id=approval_id,
+        stage_id=stage_id,
+        actor_id=actor_id,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "approval_id": apr.approval_id,
+                "status": apr.status.value,
+                "workflow_status": run.status.value,
+            },
+            indent=2,
+        )
+    )
+
+
+@workflow_app.command(name="pause")
+def workflow_pause(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    actor_id: str = typer.Option("user", "--actor", help="Actor ID"),
+    reason: str = typer.Option("paused via CLI", "--reason", help="Pause reason"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Pause an active workflow cleanly."""
+    svc = _build_workflow_service(db_path)
+    run = svc.pause_workflow(workflow_id, actor_id=actor_id, reason=reason)
+    typer.echo(json.dumps({"workflow_id": run.workflow_id, "status": run.status.value}, indent=2))
+
+
+@workflow_app.command(name="cancel")
+def workflow_cancel(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    actor_id: str = typer.Option("user", "--actor", help="Actor ID"),
+    reason: str = typer.Option("cancelled via CLI", "--reason", help="Cancellation reason"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Cancel an active workflow and pending approvals."""
+    svc = _build_workflow_service(db_path)
+    run = svc.cancel_workflow(workflow_id, actor_id=actor_id, reason=reason)
+    typer.echo(json.dumps({"workflow_id": run.workflow_id, "status": run.status.value}, indent=2))
+
+
+@workflow_app.command(name="delivery")
+def workflow_delivery(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Print persisted FullSDLCFinalReport for a completed/blocked workflow."""
+    svc = _build_workflow_service(db_path)
+    report = svc.get_final_delivery_report(workflow_id)
+    if report is None:
+        console.print(f"[yellow]No delivery report found for workflow '{workflow_id}'.[/]")
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(report.model_dump(mode="json"), indent=2))
 
 
 if __name__ == "__main__":

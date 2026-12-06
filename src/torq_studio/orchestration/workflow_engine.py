@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from torq_studio.persistence.artifact_store import ArtifactEnvelope, ArtifactStore
     from torq_studio.persistence.factory_store import FactoryStore
     from torq_studio.quality.quality_workflow import QualityWorkflowCoordinator
+    from torq_studio.workflows.composition import WorkflowCompositionService
 
 
 class WorkflowEngine:
@@ -69,6 +70,7 @@ class WorkflowEngine:
         *,
         developer_manager: DeveloperExecutionManager | None = None,
         quality_coordinator: QualityWorkflowCoordinator | None = None,
+        composition_service: WorkflowCompositionService | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
@@ -77,7 +79,20 @@ class WorkflowEngine:
         self._events = event_bus
         self._developer_manager = developer_manager
         self._quality_coordinator = quality_coordinator
+        self._composition_service = composition_service
         self._pause_flags: set[str] = set()
+
+    def _get_composition_service(self) -> WorkflowCompositionService:
+        if self._composition_service is None:
+            from torq_studio.workflows.composition import WorkflowCompositionService
+
+            self._composition_service = WorkflowCompositionService(
+                store=self._store,
+                artifact_store=self._artifact_store,
+                approval_manager=self._approvals,
+                event_bus=self._events,
+            )
+        return self._composition_service
 
     def request_pause(self, workflow_id: str) -> None:
         """Signal an in-flight workflow run to pause at the next safe boundary."""
@@ -355,6 +370,15 @@ class WorkflowEngine:
                     dispatch_item.input_payload["architecture_spec"] = parsed
                     dispatch_item.input_payload["architecture_artifact_ref"] = ref_payload
                     dispatch_item.input_payload["expected_architecture_version"] = env.version
+            elif env.artifact_type == "engineering_plan":
+                try:
+                    parsed = json.loads(env.content)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    dispatch_item.input_payload["engineering_plan_spec"] = parsed
+                    dispatch_item.input_payload["engineering_plan_artifact_ref"] = ref_payload
+                    dispatch_item.input_payload["expected_engineering_plan_version"] = env.version
 
         if stage.output_artifact_ids:
             prev_env = self._artifact_store.get_artifact(stage.output_artifact_ids[-1])
@@ -378,6 +402,10 @@ class WorkflowEngine:
         tmpl = run.metadata.get("workflow_template")
         if tmpl == "software_implementation":
             self._finalize_development_summary(run)
+            return
+        if tmpl == "full_sdlc":
+            if not run.metadata.get("development_summary_artifact_id"):
+                self._finalize_development_summary(run)
             return
         if tmpl != "initial_software_planning":
             return
@@ -433,7 +461,11 @@ class WorkflowEngine:
             DevelopmentExecutionSummary,
         )
 
-        items = self._store.get_work_items(run.workflow_id)
+        is_full_sdlc = run.metadata.get("workflow_template") == "full_sdlc"
+        items = self._store.get_work_items(
+            run.workflow_id,
+            stage_id="implementation" if is_full_sdlc else None,
+        )
         completed = [
             str(wi.input_payload.get("task_id", wi.work_item_id))
             for wi in items
@@ -491,7 +523,12 @@ class WorkflowEngine:
         sum_env = self._artifact_store.create_artifact(
             project_id=run.project_id,
             workflow_id=run.workflow_id,
-            stage_id=run.current_stage_id or "software_implementation",
+            stage_id=run.current_stage_id
+            or (
+                "implementation"
+                if run.metadata.get("workflow_template") == "full_sdlc"
+                else "software_implementation"
+            ),
             artifact_type="development_execution_summary",
             producer_agent_id="developer_agent",
             content=json.dumps(summary.model_dump(mode="json"), indent=2, sort_keys=True),
@@ -710,8 +747,17 @@ class WorkflowEngine:
                 )
 
             stage_items = self._store.get_work_items(workflow_id, active_stage.stage_id)
+            tmpl = run.metadata.get("workflow_template")
             if (
-                run.metadata.get("workflow_template") == "software_quality_delivery"
+                tmpl == "full_sdlc"
+                and active_stage.stage_id == "implementation"
+                and not stage_items
+            ):
+                comp = self._get_composition_service()
+                stage_items = comp.schedule_approved_implementation_tasks(workflow_id)
+                run = self._require_run(workflow_id)
+            if (
+                tmpl in {"software_quality_delivery", "full_sdlc"}
                 and active_stage.stage_id == "final_delivery"
             ):
                 if self._quality_coordinator is None:
@@ -724,7 +770,7 @@ class WorkflowEngine:
                     project=project, run=run, stage=active_stage
                 )
             elif (
-                run.metadata.get("workflow_template") == "software_quality_delivery"
+                tmpl in {"software_quality_delivery", "full_sdlc"}
                 and active_stage.stage_id == "documentation_approval"
             ):
                 if self._quality_coordinator is None:
@@ -858,7 +904,8 @@ class WorkflowEngine:
                     "documentation",
                 }
                 if active_stage.stage_id in quality_managed_stages and (
-                    run.metadata.get("workflow_template") == "software_quality_delivery"
+                    run.metadata.get("workflow_template")
+                    in {"software_quality_delivery", "full_sdlc"}
                     or self._quality_coordinator is not None
                 ):
                     if self._quality_coordinator is None:
@@ -1232,6 +1279,17 @@ class WorkflowEngine:
                     )
 
             # Stage work items all succeeded
+            if (
+                run.metadata.get("workflow_template") == "full_sdlc"
+                and active_stage.stage_id == "implementation"
+            ):
+                self._finalize_development_summary(run)
+                self._store.update_workflow_run(run)
+                sum_id = run.metadata.get("development_summary_artifact_id")
+                if sum_id and str(sum_id) not in active_stage.output_artifact_ids:
+                    active_stage.output_artifact_ids.append(str(sum_id))
+                    self._store.update_stage(active_stage)
+
             if active_stage.requires_approval:
                 latest_art_id = (
                     active_stage.output_artifact_ids[-1]
