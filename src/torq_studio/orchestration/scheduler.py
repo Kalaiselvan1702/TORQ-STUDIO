@@ -1,0 +1,233 @@
+"""Sequential agent scheduler bridging workflow work items to Phase 2 runtime."""
+
+from __future__ import annotations
+
+import uuid
+from typing import TYPE_CHECKING, Any
+
+from torq_studio.errors import AgentExecutionError, DependencyResolutionError, WorkflowError
+from torq_studio.orchestration.events import (
+    EVENT_AGENT_COMPLETED,
+    EVENT_AGENT_DISPATCHED,
+    EVENT_AGENT_FAILED,
+    WorkflowEventBus,
+)
+from torq_studio.orchestration.models import WorkItem, WorkItemStatus, utc_now
+from torq_studio.runtime.contracts import (
+    AgentContextItem,
+    AgentExecutionResult,
+    AgentInvocation,
+    AgentStatus,
+)
+from torq_studio.runtime.registry import AgentRegistry, AgentRegistryError
+
+if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Sequence
+
+    from torq_studio.config import StudioSettings
+    from torq_studio.persistence.factory_store import FactoryStore
+
+
+class AgentScheduler:
+    """Dispatches eligible ``WorkItem`` tasks sequentially via ``AgentRegistry``.
+
+    Enforces ``max_concurrent_developers == 1`` in Phase 3; extensible for
+    Phase 8 parallel scheduling.
+    """
+
+    def __init__(
+        self,
+        registry: AgentRegistry,
+        store: FactoryStore,
+        event_bus: WorkflowEventBus,
+        settings: StudioSettings,
+    ) -> None:
+        self._registry = registry
+        self._store = store
+        self._events = event_bus
+        self._settings = settings
+
+    @property
+    def max_concurrency(self) -> int:
+        """Maximum concurrent agent dispatches permitted in Phase 3 (strictly 1)."""
+        return min(1, self._settings.max_concurrent_developers)
+
+    def verify_agent_eligible(self, agent_id: str, *, workflow_id: str, stage_id: str) -> None:
+        """Verify assigned agent exists and is enabled without silent substitution."""
+        try:
+            agent = self._registry.get_agent(agent_id)
+        except (AgentRegistryError, AgentExecutionError) as exc:
+            raise WorkflowError(
+                f"Assigned agent '{agent_id}' is unavailable: {exc}",
+                workflow_id=workflow_id,
+                stage=stage_id,
+                safe_detail="assigned agent unavailable",
+            ) from exc
+        if not agent.definition.enabled:
+            raise WorkflowError(
+                f"Assigned agent '{agent_id}' is disabled.",
+                workflow_id=workflow_id,
+                stage=stage_id,
+                safe_detail="assigned agent disabled",
+            )
+
+    @staticmethod
+    def verify_dependencies_satisfied(
+        item: WorkItem,
+        stage_items: Sequence[WorkItem],
+    ) -> None:
+        """Ensure all declared work-item dependencies have succeeded."""
+        status_by_id = {wi.work_item_id: wi.status for wi in stage_items}
+        for dep_id in item.dependencies:
+            dep_status = status_by_id.get(dep_id)
+            if dep_status is None:
+                raise DependencyResolutionError(
+                    f"WorkItem '{item.work_item_id}' depends on missing item '{dep_id}'.",
+                    workflow_id=item.workflow_id,
+                    stage=item.stage_id,
+                )
+            if dep_status != WorkItemStatus.SUCCEEDED:
+                raise DependencyResolutionError(
+                    f"WorkItem '{item.work_item_id}' dependency '{dep_id}' is "
+                    f"'{dep_status.value}', not 'succeeded'.",
+                    workflow_id=item.workflow_id,
+                    stage=item.stage_id,
+                )
+
+    async def execute_work_item(
+        self,
+        item: WorkItem,
+        *,
+        project_id: str,
+        workspace_root: str,
+        stage_items: Sequence[WorkItem],
+        context_items: Sequence[AgentContextItem] = (),
+        cancellation_event: asyncio.Event | None = None,
+    ) -> AgentExecutionResult:
+        """Invoke the assigned ``BaseAgent`` sequentially and persist execution telemetry."""
+        self.verify_dependencies_satisfied(item, stage_items)
+        self.verify_agent_eligible(
+            item.assigned_agent_id,
+            workflow_id=item.workflow_id,
+            stage_id=item.stage_id,
+        )
+        agent = self._registry.get_agent(item.assigned_agent_id)
+
+        execution_id = f"exec-{uuid.uuid4().hex[:12]}"
+        item.execution_id = execution_id
+        self._store.save_work_item(item)
+
+        started_at = utc_now()
+        # Persist pre-dispatch execution record so crashes during external LLM calls
+        # are unambiguously detected as interrupted by RecoveryManager.
+        self._store.record_agent_execution(
+            execution_id=execution_id,
+            workflow_id=item.workflow_id,
+            stage_id=item.stage_id,
+            work_item_id=item.work_item_id,
+            agent_id=item.assigned_agent_id,
+            status="running",
+            started_at=started_at,
+        )
+
+        self._events.emit(
+            workflow_id=item.workflow_id,
+            project_id=project_id,
+            stage_id=item.stage_id,
+            work_item_id=item.work_item_id,
+            event_type=EVENT_AGENT_DISPATCHED,
+            actor_type="scheduler",
+            actor_id="sequential_scheduler",
+            safe_metadata={
+                "execution_id": execution_id,
+                "agent_id": item.assigned_agent_id,
+            },
+            message=f"Dispatched agent '{item.assigned_agent_id}' for '{item.title}'",
+        )
+
+        payload: dict[str, Any] = dict(item.input_payload)
+        payload.setdefault("work_item_id", item.work_item_id)
+        payload.setdefault("title", item.title)
+        payload.setdefault("description", item.description)
+        if item.target_files:
+            payload.setdefault("target_files", list(item.target_files))
+        if item.acceptance_criteria:
+            payload.setdefault("acceptance_criteria", list(item.acceptance_criteria))
+
+        invocation = AgentInvocation(
+            execution_id=execution_id,
+            agent_id=item.assigned_agent_id,
+            workspace_root=workspace_root,
+            project_id=project_id,
+            workflow_id=item.workflow_id,
+            task_id=item.work_item_id,
+            correlation_id=item.workflow_id,
+            input_payload=payload,
+            context_items=list(context_items),
+        )
+
+        result = await agent.execute(invocation, cancellation_event=cancellation_event)
+
+        self._store.record_agent_execution(
+            execution_id=result.execution_id,
+            workflow_id=item.workflow_id,
+            stage_id=item.stage_id,
+            work_item_id=item.work_item_id,
+            agent_id=result.agent_id,
+            status=result.status.value,
+            started_at=result.started_at,
+            completed_at=result.completed_at,
+            duration_ms=result.duration_ms,
+            requested_provider=result.requested_provider,
+            requested_model=result.requested_model,
+            actual_provider=result.actual_provider,
+            actual_model=result.actual_model,
+            fallback_used=result.fallback_used,
+            fallback_reason=result.fallback_reason,
+            iterations_used=result.iterations_used,
+            tool_calls_used=result.tool_calls_used,
+            validation_status=result.validation_status.value,
+            errors=[e.model_dump(mode="json") for e in result.errors],
+            output_preview=result.output,
+        )
+
+        if result.status == AgentStatus.SUCCEEDED:
+            self._events.emit(
+                workflow_id=item.workflow_id,
+                project_id=project_id,
+                stage_id=item.stage_id,
+                work_item_id=item.work_item_id,
+                event_type=EVENT_AGENT_COMPLETED,
+                actor_type="agent",
+                actor_id=result.agent_id,
+                safe_metadata={
+                    "execution_id": result.execution_id,
+                    "actual_provider": result.actual_provider,
+                    "actual_model": result.actual_model,
+                    "iterations_used": result.iterations_used,
+                    "tool_calls_used": result.tool_calls_used,
+                },
+                message=f"Agent '{result.agent_id}' completed '{item.title}'",
+            )
+        else:
+            err_msg = result.errors[0].message if result.errors else result.status.value
+            self._events.emit(
+                workflow_id=item.workflow_id,
+                project_id=project_id,
+                stage_id=item.stage_id,
+                work_item_id=item.work_item_id,
+                event_type=EVENT_AGENT_FAILED,
+                actor_type="agent",
+                actor_id=result.agent_id,
+                safe_metadata={
+                    "execution_id": result.execution_id,
+                    "status": result.status.value,
+                    "error": err_msg,
+                },
+                message=f"Agent '{result.agent_id}' failed '{item.title}': {err_msg}",
+            )
+        return result
+
+
+__all__ = ["AgentScheduler"]

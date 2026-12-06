@@ -1,0 +1,970 @@
+"""Deterministic sequential workflow execution engine for TORQ STUDIO."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import TYPE_CHECKING
+
+from torq_studio.errors import WorkflowError, WorkflowTransitionError
+from torq_studio.orchestration.dependency_resolver import TaskDependencyResolver
+from torq_studio.orchestration.events import (
+    EVENT_ARTIFACT_CREATED,
+    EVENT_STAGE_BLOCKED,
+    EVENT_STAGE_COMPLETED,
+    EVENT_STAGE_FAILED,
+    EVENT_STAGE_STARTED,
+    EVENT_WORK_ITEM_COMPLETED,
+    EVENT_WORK_ITEM_FAILED,
+    EVENT_WORK_ITEM_READY,
+    EVENT_WORK_ITEM_STARTED,
+    EVENT_WORKFLOW_CANCELLED,
+    EVENT_WORKFLOW_COMPLETED,
+    EVENT_WORKFLOW_FAILED,
+    EVENT_WORKFLOW_PAUSED,
+    EVENT_WORKFLOW_RESUMED,
+    EVENT_WORKFLOW_STARTED,
+    WorkflowEventBus,
+)
+from torq_studio.orchestration.models import (
+    ApprovalRequest,
+    ApprovalStatus,
+    ApprovalType,
+    StageStatus,
+    WorkflowRun,
+    WorkflowStage,
+    WorkflowStatus,
+    WorkItem,
+    WorkItemStatus,
+    utc_now,
+)
+from torq_studio.orchestration.state_machine import (
+    TERMINAL_WORKFLOW_STATES,
+    WorkflowStateMachine,
+)
+from torq_studio.runtime.contracts import AgentContextItem, AgentStatus
+
+if TYPE_CHECKING:
+    import asyncio
+
+    from torq_studio.orchestration.approval_manager import ApprovalManager
+    from torq_studio.orchestration.scheduler import AgentScheduler
+    from torq_studio.persistence.artifact_store import ArtifactEnvelope, ArtifactStore
+    from torq_studio.persistence.factory_store import FactoryStore
+
+
+class WorkflowEngine:
+    """Coordinates sequential stage execution, approvals, pause/resume, and cancellation."""
+
+    def __init__(
+        self,
+        store: FactoryStore,
+        artifact_store: ArtifactStore,
+        approval_manager: ApprovalManager,
+        scheduler: AgentScheduler,
+        event_bus: WorkflowEventBus,
+    ) -> None:
+        self._store = store
+        self._artifact_store = artifact_store
+        self._approvals = approval_manager
+        self._scheduler = scheduler
+        self._events = event_bus
+        self._pause_flags: set[str] = set()
+
+    def request_pause(self, workflow_id: str) -> None:
+        """Signal an in-flight workflow run to pause at the next safe boundary."""
+        self._pause_flags.add(workflow_id)
+
+    def _require_run(self, workflow_id: str) -> WorkflowRun:
+        run = self._store.get_workflow_run(workflow_id)
+        if run is None:
+            raise WorkflowError(
+                f"Workflow run '{workflow_id}' not found.",
+                workflow_id=workflow_id,
+                safe_detail="workflow not found",
+            )
+        return run
+
+    def _transition_run(
+        self,
+        run: WorkflowRun,
+        target: WorkflowStatus,
+        *,
+        actor_type: str,
+        actor_id: str,
+        reason: str,
+        event_type: str | None = None,
+        idempotent: bool = False,
+    ) -> WorkflowRun:
+        new_status, record = WorkflowStateMachine.transition_workflow(
+            run.status,
+            target,
+            workflow_id=run.workflow_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+            idempotent=idempotent,
+        )
+        if record is None:
+            return run
+        run.status = new_status
+        now = utc_now()
+        if new_status == WorkflowStatus.RUNNING and run.started_at is None:
+            run.started_at = now
+        elif new_status == WorkflowStatus.PAUSED:
+            run.paused_at = now
+        elif new_status == WorkflowStatus.CANCELLED:
+            run.cancelled_at = now
+        elif new_status in {WorkflowStatus.COMPLETED, WorkflowStatus.FAILED}:
+            run.completed_at = now
+
+        evt = (
+            self._events.build_event(
+                workflow_id=run.workflow_id,
+                project_id=run.project_id,
+                stage_id=run.current_stage_id,
+                event_type=event_type,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                safe_metadata={
+                    "previous_state": record.previous_state,
+                    "new_state": record.new_state,
+                    "reason": reason,
+                },
+            )
+            if event_type
+            else None
+        )
+        self._store.update_workflow_run(run, event=evt)
+        if evt is not None:
+            self._events.publish_to_sse(evt, message=f"Workflow {new_status.value}: {reason}")
+        return run
+
+    def _transition_stage(
+        self,
+        stage: WorkflowStage,
+        project_id: str,
+        target: StageStatus,
+        *,
+        actor_type: str,
+        actor_id: str,
+        reason: str,
+        event_type: str | None = None,
+        idempotent: bool = False,
+    ) -> WorkflowStage:
+        new_status, record = WorkflowStateMachine.transition_stage(
+            stage.status,
+            target,
+            workflow_id=stage.workflow_id,
+            stage_id=stage.stage_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+            idempotent=idempotent,
+        )
+        if record is None:
+            return stage
+        stage.status = new_status
+        now = utc_now()
+        if new_status == StageStatus.RUNNING and stage.started_at is None:
+            stage.started_at = now
+        elif new_status in {StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.CANCELLED}:
+            stage.completed_at = now
+        elif new_status == StageStatus.READY:
+            stage.completed_at = None
+
+        evt = (
+            self._events.build_event(
+                workflow_id=stage.workflow_id,
+                project_id=project_id,
+                stage_id=stage.stage_id,
+                event_type=event_type,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                safe_metadata={
+                    "previous_state": record.previous_state,
+                    "new_state": record.new_state,
+                    "reason": reason,
+                },
+            )
+            if event_type
+            else None
+        )
+        self._store.update_stage(stage, event=evt)
+        if evt is not None:
+            self._events.publish_to_sse(evt, message=f"Stage '{stage.stage_id}' {new_status.value}")
+        return stage
+
+    def _transition_work_item(
+        self,
+        item: WorkItem,
+        project_id: str,
+        target: WorkItemStatus,
+        *,
+        actor_type: str,
+        actor_id: str,
+        reason: str,
+        event_type: str | None = None,
+    ) -> WorkItem:
+        new_status, record = WorkflowStateMachine.transition_work_item(
+            item.status,
+            target,
+            workflow_id=item.workflow_id,
+            stage_id=item.stage_id,
+            work_item_id=item.work_item_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+        )
+        if record is None:
+            return item
+        item.status = new_status
+        if new_status in {
+            WorkItemStatus.SUCCEEDED,
+            WorkItemStatus.FAILED,
+            WorkItemStatus.CANCELLED,
+        }:
+            item.completed_at = utc_now()
+        self._store.save_work_item(item)
+        if event_type:
+            self._events.emit(
+                workflow_id=item.workflow_id,
+                project_id=project_id,
+                stage_id=item.stage_id,
+                work_item_id=item.work_item_id,
+                event_type=event_type,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                safe_metadata={
+                    "previous_state": record.previous_state,
+                    "new_state": record.new_state,
+                    "reason": reason,
+                },
+                message=f"WorkItem '{item.title}' -> {new_status.value}",
+            )
+        return item
+
+    def _build_stage_context(
+        self,
+        run: WorkflowRun,
+        stage: WorkflowStage,
+        *,
+        feedback: str | None = None,
+    ) -> list[AgentContextItem]:
+        """Collect referenced input artifacts and any review feedback as context items."""
+        items: list[AgentContextItem] = []
+        seen_ids: set[str] = set()
+        artifact_ids = list(stage.input_artifact_ids)
+        for dep_id in stage.depends_on:
+            for st in self._store.get_stages(run.workflow_id):
+                if st.stage_id == dep_id:
+                    artifact_ids.extend(st.output_artifact_ids)
+
+        for art_id in artifact_ids:
+            if art_id in seen_ids:
+                continue
+            seen_ids.add(art_id)
+            env = self._artifact_store.get_artifact(art_id)
+            if env is not None:
+                items.append(
+                    AgentContextItem(
+                        source_type="artifact",
+                        source_ref=f"{env.artifact_id}@v{env.version}",
+                        title=f"{env.artifact_type} (v{env.version})",
+                        content=env.content,
+                        contains_code=False,
+                    )
+                )
+
+        if feedback:
+            items.append(
+                AgentContextItem(
+                    source_type="approval_feedback",
+                    source_ref=f"{run.workflow_id}/{stage.stage_id}",
+                    title="Human Change Request Feedback",
+                    content=feedback,
+                    contains_code=False,
+                )
+            )
+        return items
+
+    def _persist_work_item_artifact(
+        self,
+        *,
+        project_id: str,
+        stage: WorkflowStage,
+        item: WorkItem,
+        content_dict: dict[str, object],
+        validation_status: str,
+    ) -> ArtifactEnvelope:
+        content_json = json.dumps(content_dict, indent=2, sort_keys=True, default=str)
+        existing = self._artifact_store.list_artifacts(
+            workflow_id=stage.workflow_id,
+            stage_id=stage.stage_id,
+            artifact_type=item.artifact_type,
+            latest_only=True,
+        )
+        if existing:
+            env = self._artifact_store.create_revision(
+                existing[0].artifact_id,
+                producer_agent_id=item.assigned_agent_id,
+                content=content_json,
+                content_format="json",
+                validation_status=validation_status,
+                metadata={"work_item_id": item.work_item_id},
+                reject_duplicate_content=False,
+            )
+        else:
+            env = self._artifact_store.create_artifact(
+                project_id=project_id,
+                workflow_id=stage.workflow_id,
+                stage_id=stage.stage_id,
+                artifact_type=item.artifact_type,
+                producer_agent_id=item.assigned_agent_id,
+                content=content_json,
+                content_format="json",
+                validation_status=validation_status,
+                metadata={"work_item_id": item.work_item_id},
+            )
+        self._events.emit(
+            workflow_id=stage.workflow_id,
+            project_id=project_id,
+            stage_id=stage.stage_id,
+            work_item_id=item.work_item_id,
+            event_type=EVENT_ARTIFACT_CREATED,
+            actor_type="orchestrator",
+            actor_id="artifact_store",
+            safe_metadata={
+                "artifact_id": env.artifact_id,
+                "version": env.version,
+                "artifact_type": env.artifact_type,
+                "content_hash": env.content_hash,
+            },
+            message=f"Stored artifact {env.artifact_id} v{env.version}",
+        )
+        return env
+
+    async def start_or_resume(
+        self,
+        workflow_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "system",
+        cancellation_event: asyncio.Event | None = None,
+        is_resume: bool = False,
+    ) -> WorkflowRun:
+        """Start a CREATED/READY workflow or resume a PAUSED/approved workflow."""
+        self._pause_flags.discard(workflow_id)
+        run = self._require_run(workflow_id)
+
+        if run.status in TERMINAL_WORKFLOW_STATES:
+            raise WorkflowTransitionError(
+                f"Cannot run workflow '{workflow_id}' in terminal state '{run.status.value}'.",
+                workflow_id=workflow_id,
+                from_state=run.status.value,
+                to_state=WorkflowStatus.RUNNING.value,
+            )
+
+        if run.status == WorkflowStatus.WAITING_FOR_APPROVAL:
+            pending = self._approvals.get_pending_approvals(workflow_id)
+            if pending:
+                raise WorkflowTransitionError(
+                    f"Workflow '{workflow_id}' is blocked waiting for pending approval "
+                    f"'{pending[0].approval_id}'.",
+                    workflow_id=workflow_id,
+                    from_state=run.status.value,
+                    to_state=WorkflowStatus.RUNNING.value,
+                )
+
+        if run.status == WorkflowStatus.RECOVERY_REQUIRED:
+            raise WorkflowTransitionError(
+                f"Workflow '{workflow_id}' requires recovery before execution.",
+                workflow_id=workflow_id,
+                from_state=run.status.value,
+                to_state=WorkflowStatus.RUNNING.value,
+            )
+
+        if run.status == WorkflowStatus.CREATED:
+            run = self._transition_run(
+                run,
+                WorkflowStatus.READY,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason="workflow initialized",
+            )
+
+        if run.status != WorkflowStatus.RUNNING:
+            evt_type = EVENT_WORKFLOW_RESUMED if is_resume else EVENT_WORKFLOW_STARTED
+            reason = "workflow resumed" if is_resume else "workflow started"
+            run = self._transition_run(
+                run,
+                WorkflowStatus.RUNNING,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason=reason,
+                event_type=evt_type,
+            )
+
+        project = self._store.get_project(run.project_id)
+        if project is None:
+            raise WorkflowError(
+                f"Project '{run.project_id}' for workflow '{workflow_id}' not found.",
+                workflow_id=workflow_id,
+            )
+
+        stages = self._store.get_stages(workflow_id)
+        TaskDependencyResolver.validate_and_order_stages(stages)
+
+        # Retrieve latest change-request feedback if stage is re-running after CHANGES_REQUESTED
+        change_feedback: dict[str, str] = {}
+        for apr in self._approvals.get_approval_history(workflow_id):
+            if apr.status == ApprovalStatus.CHANGES_REQUESTED and apr.feedback:
+                change_feedback[apr.stage_id] = apr.feedback
+
+        while True:
+            if cancellation_event is not None and cancellation_event.is_set():
+                return self.cancel_workflow(
+                    workflow_id,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason="cancellation requested",
+                )
+            if workflow_id in self._pause_flags:
+                self._pause_flags.discard(workflow_id)
+                return self.pause_workflow(
+                    workflow_id,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason="pause requested",
+                )
+
+            stages = self._store.get_stages(workflow_id)
+            if all(st.status == StageStatus.SUCCEEDED for st in stages):
+                run.current_stage_id = None
+                return self._transition_run(
+                    run,
+                    WorkflowStatus.COMPLETED,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason="all workflow stages succeeded",
+                    event_type=EVENT_WORKFLOW_COMPLETED,
+                )
+
+            # Prefer any already-RUNNING stage (on clean restart resume), else next ready stage
+            active_stage = next((st for st in stages if st.status == StageStatus.RUNNING), None)
+            if active_stage is None:
+                ready_stages = TaskDependencyResolver.get_ready_stages(stages)
+                if not ready_stages:
+                    run.failure_reason = "No eligible stages remain before workflow completion."
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=run.failure_reason,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+                active_stage = ready_stages[0]
+
+            run.current_stage_id = active_stage.stage_id
+            run = self._store.update_workflow_run(run)
+
+            if active_stage.status == StageStatus.PENDING:
+                active_stage = self._transition_stage(
+                    active_stage,
+                    project.project_id,
+                    StageStatus.READY,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason="dependencies satisfied",
+                )
+            if active_stage.status == StageStatus.READY:
+                active_stage = self._transition_stage(
+                    active_stage,
+                    project.project_id,
+                    StageStatus.RUNNING,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason="stage execution started",
+                    event_type=EVENT_STAGE_STARTED,
+                )
+
+            stage_items = self._store.get_work_items(workflow_id, active_stage.stage_id)
+            if not stage_items and active_stage.assigned_agent_id:
+                default_item = WorkItem(
+                    work_item_id=f"wi-{uuid.uuid4().hex[:8]}",
+                    workflow_id=workflow_id,
+                    stage_id=active_stage.stage_id,
+                    title=active_stage.name,
+                    description=active_stage.description or active_stage.name,
+                    assigned_agent_id=active_stage.assigned_agent_id,
+                )
+                self._store.save_work_item(default_item)
+                stage_items = [default_item]
+
+            TaskDependencyResolver.validate_and_order(stage_items)
+            context_items = self._build_stage_context(
+                run,
+                active_stage,
+                feedback=change_feedback.get(active_stage.stage_id),
+            )
+
+            while True:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    return self.cancel_workflow(
+                        workflow_id,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason="cancellation requested",
+                    )
+                if workflow_id in self._pause_flags:
+                    self._pause_flags.discard(workflow_id)
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.PAUSED,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason="workflow paused",
+                    )
+                    return self.pause_workflow(
+                        workflow_id,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason="pause requested",
+                    )
+
+                stage_items = self._store.get_work_items(workflow_id, active_stage.stage_id)
+                newly_blocked = TaskDependencyResolver.propagate_failures(stage_items)
+                for blocked_item in newly_blocked:
+                    self._store.save_work_item(blocked_item)
+
+                if all(wi.status == WorkItemStatus.SUCCEEDED for wi in stage_items):
+                    break
+
+                ready_items = TaskDependencyResolver.get_ready_items(stage_items)
+                if not ready_items:
+                    # Stage failed or blocked
+                    fail_msg = f"Stage '{active_stage.stage_id}' cannot proceed; work items failed."
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=fail_msg,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = fail_msg
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=fail_msg,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+
+                next_item = ready_items[0]
+                if next_item.status == WorkItemStatus.PENDING:
+                    next_item = self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.READY,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason="dependencies satisfied",
+                        event_type=EVENT_WORK_ITEM_READY,
+                    )
+                if next_item.status == WorkItemStatus.READY:
+                    next_item = self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.RUNNING,
+                        actor_type="scheduler",
+                        actor_id="sequential_scheduler",
+                        reason="dispatched to agent",
+                        event_type=EVENT_WORK_ITEM_STARTED,
+                    )
+
+                try:
+                    exec_res = await self._scheduler.execute_work_item(
+                        next_item,
+                        project_id=project.project_id,
+                        workspace_root=project.workspace_root,
+                        stage_items=stage_items,
+                        context_items=context_items,
+                        cancellation_event=cancellation_event,
+                    )
+                except Exception as exc:
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=str(exc),
+                        event_type=EVENT_WORK_ITEM_FAILED,
+                    )
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=str(exc),
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = str(exc)
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=str(exc),
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+
+                if exec_res.status == AgentStatus.CANCELLED:
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.CANCELLED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason="agent execution cancelled",
+                    )
+                    return self.cancel_workflow(
+                        workflow_id,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason="agent execution cancelled",
+                    )
+
+                if exec_res.status == AgentStatus.SUCCEEDED:
+                    payload = exec_res.validated_output or {"output": exec_res.output or ""}
+                    env = self._persist_work_item_artifact(
+                        project_id=project.project_id,
+                        stage=active_stage,
+                        item=next_item,
+                        content_dict=payload,
+                        validation_status=exec_res.validation_status.value,
+                    )
+                    if env.artifact_id not in active_stage.output_artifact_ids:
+                        active_stage.output_artifact_ids.append(env.artifact_id)
+                        self._store.update_stage(active_stage)
+
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.SUCCEEDED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason="agent execution succeeded",
+                        event_type=EVENT_WORK_ITEM_COMPLETED,
+                    )
+                else:
+                    err_text = (
+                        exec_res.errors[0].message
+                        if exec_res.errors
+                        else exec_res.status.value
+                    )
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_WORK_ITEM_FAILED,
+                    )
+                    newly_blocked = TaskDependencyResolver.propagate_failures(
+                        self._store.get_work_items(workflow_id, active_stage.stage_id)
+                    )
+                    for b_item in newly_blocked:
+                        self._store.save_work_item(b_item)
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = err_text
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+
+            # Stage work items all succeeded
+            if active_stage.requires_approval:
+                latest_art_id = (
+                    active_stage.output_artifact_ids[-1]
+                    if active_stage.output_artifact_ids
+                    else None
+                )
+                latest_ver: int | None = None
+                if latest_art_id is not None:
+                    env_obj = self._artifact_store.get_artifact(latest_art_id)
+                    latest_ver = env_obj.version if env_obj else None
+
+                self._approvals.create_approval_request(
+                    workflow_id=workflow_id,
+                    stage_id=active_stage.stage_id,
+                    artifact_id=latest_art_id,
+                    artifact_version=latest_ver,
+                    approval_type=ApprovalType.STAGE_GATE,
+                    project_id=project.project_id,
+                )
+                self._transition_stage(
+                    active_stage,
+                    project.project_id,
+                    StageStatus.WAITING_FOR_APPROVAL,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason="awaiting human approval",
+                )
+                return self._transition_run(
+                    run,
+                    WorkflowStatus.WAITING_FOR_APPROVAL,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason=f"stage '{active_stage.stage_id}' awaits approval",
+                )
+
+            self._transition_stage(
+                active_stage,
+                project.project_id,
+                StageStatus.SUCCEEDED,
+                actor_type="orchestrator",
+                actor_id="workflow_engine",
+                reason="stage completed",
+                event_type=EVENT_STAGE_COMPLETED,
+            )
+
+    def _block_dependent_stages(
+        self,
+        workflow_id: str,
+        project_id: str,
+        failed_stage_id: str,
+    ) -> None:
+        stages = self._store.get_stages(workflow_id)
+        blocked_ids = {failed_stage_id}
+        changed = True
+        while changed:
+            changed = False
+            for st in stages:
+                if st.status == StageStatus.PENDING and any(
+                    dep in blocked_ids for dep in st.depends_on
+                ):
+                    self._transition_stage(
+                        st,
+                        project_id,
+                        StageStatus.BLOCKED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=f"blocked by upstream stage '{failed_stage_id}'",
+                        event_type=EVENT_STAGE_BLOCKED,
+                    )
+                    blocked_ids.add(st.stage_id)
+                    changed = True
+
+    def pause_workflow(
+        self,
+        workflow_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "user",
+        reason: str = "paused by user",
+    ) -> WorkflowRun:
+        """Pause a running or ready workflow."""
+        run = self._require_run(workflow_id)
+        for st in self._store.get_stages(workflow_id):
+            if st.status == StageStatus.RUNNING:
+                self._transition_stage(
+                    st,
+                    run.project_id,
+                    StageStatus.PAUSED,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=reason,
+                    idempotent=True,
+                )
+        return self._transition_run(
+            run,
+            WorkflowStatus.PAUSED,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+            event_type=EVENT_WORKFLOW_PAUSED,
+            idempotent=True,
+        )
+
+    def cancel_workflow(
+        self,
+        workflow_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "user",
+        reason: str = "cancelled by user",
+    ) -> WorkflowRun:
+        """Cancel a workflow, non-terminal stages/items, and pending approvals."""
+        run = self._require_run(workflow_id)
+        self._approvals.cancel_pending_for_workflow(
+            workflow_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+        )
+        for wi in self._store.get_work_items(workflow_id):
+            if wi.status in {
+                WorkItemStatus.PENDING,
+                WorkItemStatus.READY,
+                WorkItemStatus.RUNNING,
+                WorkItemStatus.BLOCKED,
+            }:
+                self._transition_work_item(
+                    wi,
+                    run.project_id,
+                    WorkItemStatus.CANCELLED,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=reason,
+                )
+        for st in self._store.get_stages(workflow_id):
+            if st.status in {
+                StageStatus.PENDING,
+                StageStatus.READY,
+                StageStatus.RUNNING,
+                StageStatus.WAITING_FOR_APPROVAL,
+                StageStatus.PAUSED,
+                StageStatus.BLOCKED,
+            }:
+                self._transition_stage(
+                    st,
+                    run.project_id,
+                    StageStatus.CANCELLED,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=reason,
+                    idempotent=True,
+                )
+        return self._transition_run(
+            run,
+            WorkflowStatus.CANCELLED,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
+            event_type=EVENT_WORKFLOW_CANCELLED,
+            idempotent=True,
+        )
+
+    def handle_approval_decision(
+        self,
+        *,
+        approval_id: str,
+        decision: ApprovalStatus,
+        actor_type: str,
+        actor_id: str,
+        feedback: str | None = None,
+    ) -> tuple[ApprovalRequest, WorkflowRun]:
+        """Resolve an approval gate and apply the resulting stage/workflow transition."""
+        approval = self._approvals.resolve(
+            approval_id,
+            decision=decision,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            feedback=feedback,
+        )
+        run = self._require_run(approval.workflow_id)
+        stages = {st.stage_id: st for st in self._store.get_stages(run.workflow_id)}
+        stage = stages.get(approval.stage_id)
+        if stage is None:
+            raise WorkflowError(
+                f"Stage '{approval.stage_id}' not found for approval '{approval_id}'.",
+                workflow_id=run.workflow_id,
+                stage=approval.stage_id,
+            )
+
+        if decision == ApprovalStatus.APPROVED:
+            if stage.status == StageStatus.WAITING_FOR_APPROVAL:
+                self._transition_stage(
+                    stage,
+                    run.project_id,
+                    StageStatus.SUCCEEDED,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=feedback or "approved by user",
+                    event_type=EVENT_STAGE_COMPLETED,
+                )
+            return approval, self._store.get_workflow_run(run.workflow_id) or run
+
+        if decision == ApprovalStatus.REJECTED:
+            if stage.status == StageStatus.WAITING_FOR_APPROVAL:
+                self._transition_stage(
+                    stage,
+                    run.project_id,
+                    StageStatus.FAILED,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=feedback or "rejected by user",
+                    event_type=EVENT_STAGE_FAILED,
+                )
+            self._block_dependent_stages(run.workflow_id, run.project_id, stage.stage_id)
+            run.failure_reason = feedback or f"Approval rejected at stage '{stage.stage_id}'."
+            updated_run = self._transition_run(
+                run,
+                WorkflowStatus.FAILED,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason=run.failure_reason,
+                event_type=EVENT_WORKFLOW_FAILED,
+            )
+            return approval, updated_run
+
+        if decision == ApprovalStatus.CHANGES_REQUESTED:
+            # Route stage back to READY and reset stage work items to PENDING for new version
+            if stage.status == StageStatus.WAITING_FOR_APPROVAL:
+                self._transition_stage(
+                    stage,
+                    run.project_id,
+                    StageStatus.SUCCEEDED,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason="preparing stage revision",
+                )
+            stage.retry_count += 1
+            self._transition_stage(
+                stage,
+                run.project_id,
+                StageStatus.READY,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason=feedback or "changes requested by user",
+            )
+            for wi in self._store.get_work_items(run.workflow_id, stage.stage_id):
+                wi.status = WorkItemStatus.PENDING
+                wi.retry_count += 1
+                wi.completed_at = None
+                self._store.save_work_item(wi)
+            return approval, self._store.get_workflow_run(run.workflow_id) or run
+
+        return approval, run
+
+
+__all__ = ["WorkflowEngine"]
