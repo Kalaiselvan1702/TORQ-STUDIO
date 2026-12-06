@@ -66,6 +66,12 @@ from torq_studio.agents.definitions import (
     default_specialist_budget,
     default_specialist_model_preferences,
 )
+from torq_studio.agents.developer import (
+    DEVELOPER_MODEL_READ_TOOLS,
+    DEVELOPER_PROMPT_VERSION,
+    DeveloperAgent,
+    build_developer_agent_definition,
+)
 from torq_studio.agents.engineering_planner import EngineeringPlannerAgent
 from torq_studio.agents.prompts import (
     ENGINEERING_PLANNER_PROMPT_VERSION,
@@ -100,6 +106,8 @@ __all__ = [
     "ARTIFACT_TYPE_ENGINEERING_PLAN",
     "ARTIFACT_TYPE_REQUIREMENTS",
     "DENIED_MUTATION_AND_EXECUTION_TOOLS",
+    "DEVELOPER_MODEL_READ_TOOLS",
+    "DEVELOPER_PROMPT_VERSION",
     "ENGINEERING_PLANNER_ID",
     "ENGINEERING_PLANNER_PROMPT_VERSION",
     "INITIAL_PLANNING_WORKFLOW_ID",
@@ -132,6 +140,7 @@ __all__ = [
     "DataArchitecture",
     "DataEntity",
     "DeliveryMilestone",
+    "DeveloperAgent",
     "EngineeringEpic",
     "EngineeringExecutiveSummary",
     "EngineeringPlan",
@@ -164,6 +173,7 @@ __all__ = [
     "TechnologyDecision",
     "TestingStrategy",
     "assess_phase5_readiness",
+    "build_developer_agent_definition",
     "build_engineering_planner_definition",
     "build_initial_planning_workflow_definition",
     "build_phase4_specialist_definitions",

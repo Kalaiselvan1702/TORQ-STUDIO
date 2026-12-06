@@ -99,12 +99,42 @@ class ApprovalRequiredError(StudioError):
         self.stage = stage
 
 
+class WorkspaceSecurityError(StudioError):
+    """Raised when a file path, symlink, secret, or workspace rule is violated."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(message, safe_detail=safe_detail)
+        self.path = path
+
+
+class CommandPolicyError(StudioError):
+    """Raised when a sandbox command violates the structured command allowlist."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        executable: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(message, safe_detail=safe_detail)
+        self.executable = executable
+
+
 __all__ = [
     "AgentExecutionError",
     "ApprovalRequiredError",
     "ArtifactValidationError",
+    "CommandPolicyError",
     "DependencyResolutionError",
     "StudioError",
     "WorkflowError",
     "WorkflowTransitionError",
+    "WorkspaceSecurityError",
 ]

@@ -47,6 +47,7 @@ from torq_studio.runtime.contracts import AgentContextItem, AgentStatus
 if TYPE_CHECKING:
     import asyncio
 
+    from torq_studio.development.execution_manager import DeveloperExecutionManager
     from torq_studio.orchestration.approval_manager import ApprovalManager
     from torq_studio.orchestration.scheduler import AgentScheduler
     from torq_studio.persistence.artifact_store import ArtifactEnvelope, ArtifactStore
@@ -63,12 +64,15 @@ class WorkflowEngine:
         approval_manager: ApprovalManager,
         scheduler: AgentScheduler,
         event_bus: WorkflowEventBus,
+        *,
+        developer_manager: DeveloperExecutionManager | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
         self._approvals = approval_manager
         self._scheduler = scheduler
         self._events = event_bus
+        self._developer_manager = developer_manager
         self._pause_flags: set[str] = set()
 
     def request_pause(self, workflow_id: str) -> None:
@@ -366,8 +370,12 @@ class WorkflowEngine:
         return dispatch_item
 
     def _update_completion_readiness_metadata(self, run: WorkflowRun) -> None:
-        """Annotate ``initial_software_planning`` runs with honest Phase 5 readiness state."""
-        if run.metadata.get("workflow_template") != "initial_software_planning":
+        """Annotate completed planning or development workflows with honest handoff state."""
+        tmpl = run.metadata.get("workflow_template")
+        if tmpl == "software_implementation":
+            self._finalize_development_summary(run)
+            return
+        if tmpl != "initial_software_planning":
             return
 
         artifacts = self._artifact_store.list_artifacts(
@@ -413,6 +421,83 @@ class WorkflowEngine:
             if phase_5_ready
             else "blocked_unresolved_planning_items"
         )
+
+    def _finalize_development_summary(self, run: WorkflowRun) -> None:
+        """Persist final Phase 6 Code Review & QA handoff summary on development completion."""
+        from torq_studio.development.contracts import (
+            DeveloperExecutionReport,
+            DevelopmentExecutionSummary,
+        )
+
+        items = self._store.get_work_items(run.workflow_id)
+        completed = [
+            str(wi.input_payload.get("task_id", wi.work_item_id))
+            for wi in items
+            if wi.status == WorkItemStatus.SUCCEEDED
+        ]
+        failed = [
+            str(wi.input_payload.get("task_id", wi.work_item_id))
+            for wi in items
+            if wi.status == WorkItemStatus.FAILED
+        ]
+        blocked = [
+            str(wi.input_payload.get("task_id", wi.work_item_id))
+            for wi in items
+            if wi.status not in {WorkItemStatus.SUCCEEDED, WorkItemStatus.FAILED}
+        ]
+        changed: set[str] = set()
+        created: set[str] = set()
+        outcomes: dict[str, str] = {}
+        unresolved: list[str] = []
+        limitations: list[str] = []
+
+        rpts = self._artifact_store.list_artifacts(
+            workflow_id=run.workflow_id,
+            artifact_type="developer_execution_report",
+            latest_only=True,
+        )
+        for env in rpts:
+            rpt = DeveloperExecutionReport.model_validate(json.loads(env.content))
+            changed.update(rpt.changed_files)
+            created.update(rpt.created_files)
+            outcomes[rpt.task_id] = rpt.status.value
+            unresolved.extend(rpt.failure_details)
+            limitations.extend(rpt.known_limitations)
+
+        ready = len(failed) == 0 and len(blocked) == 0 and len(completed) == len(items)
+        summary = DevelopmentExecutionSummary(
+            project_id=run.project_id,
+            workflow_id=run.workflow_id,
+            engineering_plan_artifact_id=str(
+                run.metadata.get("engineering_plan_artifact_id", "unknown")
+            ),
+            engineering_plan_version=int(run.metadata.get("engineering_plan_version", 1)),
+            completed_tasks=completed,
+            failed_tasks=failed,
+            blocked_tasks=blocked,
+            changed_files=sorted(changed),
+            created_files=sorted(created),
+            validation_outcomes=outcomes,
+            unresolved_issues=unresolved,
+            deferred_work=[],
+            known_limitations=sorted(set(limitations)),
+            handoff_status="awaiting_phase_6_review_and_qa" if ready else "failed",
+            ready_for_phase_6_review=ready,
+        )
+        sum_env = self._artifact_store.create_artifact(
+            project_id=run.project_id,
+            workflow_id=run.workflow_id,
+            stage_id=run.current_stage_id or "software_implementation",
+            artifact_type="development_execution_summary",
+            producer_agent_id="developer_agent",
+            content=json.dumps(summary.model_dump(mode="json"), indent=2, sort_keys=True),
+            content_format="json",
+            validation_status="valid",
+        )
+        run.metadata["awaiting_phase_6_review_and_qa"] = ready
+        run.metadata["ready_for_phase_6_review"] = ready
+        run.metadata["handoff_status"] = summary.handoff_status
+        run.metadata["development_summary_artifact_id"] = sum_env.artifact_id
 
     def _persist_work_item_artifact(
         self,
@@ -727,6 +812,118 @@ class WorkflowEngine:
                     next_item,
                     feedback=change_feedback.get(active_stage.stage_id),
                 )
+                if next_item.assigned_agent_id == "developer_agent":
+                    if self._developer_manager is None:
+                        raise WorkflowError(
+                            "Developer work items require a configured DeveloperExecutionManager.",
+                            workflow_id=workflow_id,
+                            stage=active_stage.stage_id,
+                        )
+                    dev_outcome = await self._developer_manager.execute_task(
+                        project=project,
+                        run=run,
+                        stage=active_stage,
+                        item=dispatch_item,
+                        stage_items=stage_items,
+                        cancellation_event=cancellation_event,
+                    )
+                    from torq_studio.development.contracts import ExecutionOutcomeStatus
+
+                    dev_status = dev_outcome.report.status
+                    if dev_status == ExecutionOutcomeStatus.CANCELLED:
+                        self._transition_work_item(
+                            next_item,
+                            project.project_id,
+                            WorkItemStatus.CANCELLED,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason="developer execution cancelled",
+                        )
+                        return self.cancel_workflow(
+                            workflow_id,
+                            actor_type=actor_type,
+                            actor_id=actor_id,
+                            reason="developer execution cancelled",
+                        )
+                    if dev_outcome.requires_human_attention:
+                        next_item.status = WorkItemStatus.PENDING
+                        self._store.save_work_item(next_item)
+                        rpt_art = dev_outcome.report_artifact
+                        self._approvals.create_approval_request(
+                            workflow_id=workflow_id,
+                            stage_id=active_stage.stage_id,
+                            artifact_id=rpt_art.artifact_id if rpt_art else None,
+                            artifact_version=rpt_art.version if rpt_art else None,
+                            approval_type=ApprovalType.STAGE_GATE,
+                            project_id=project.project_id,
+                        )
+                        self._transition_stage(
+                            active_stage,
+                            project.project_id,
+                            StageStatus.WAITING_FOR_APPROVAL,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason=dev_outcome.attention_reason or "human intervention required",
+                        )
+                        return self._transition_run(
+                            run,
+                            WorkflowStatus.WAITING_FOR_APPROVAL,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason=dev_outcome.attention_reason or "human intervention required",
+                        )
+                    if dev_status == ExecutionOutcomeStatus.SUCCEEDED:
+                        self._transition_work_item(
+                            next_item,
+                            project.project_id,
+                            WorkItemStatus.SUCCEEDED,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason="developer execution succeeded",
+                            event_type=EVENT_WORK_ITEM_COMPLETED,
+                        )
+                        continue
+                    err_text = (
+                        dev_outcome.report.failure_details[0]
+                        if dev_outcome.report.failure_details
+                        else dev_status.value
+                    )
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_WORK_ITEM_FAILED,
+                    )
+                    newly_blocked = TaskDependencyResolver.propagate_failures(
+                        self._store.get_work_items(workflow_id, active_stage.stage_id)
+                    )
+                    for b_item in newly_blocked:
+                        self._store.save_work_item(b_item)
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = err_text
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+
                 try:
                     exec_res = await self._scheduler.execute_work_item(
                         dispatch_item,
@@ -1040,6 +1237,11 @@ class WorkflowEngine:
 
         if decision == ApprovalStatus.APPROVED:
             if stage.status == StageStatus.WAITING_FOR_APPROVAL:
+                remaining_items = [
+                    wi
+                    for wi in self._store.get_work_items(run.workflow_id, stage.stage_id)
+                    if wi.status != WorkItemStatus.SUCCEEDED
+                ]
                 self._transition_stage(
                     stage,
                     run.project_id,
@@ -1047,8 +1249,17 @@ class WorkflowEngine:
                     actor_type=actor_type,
                     actor_id=actor_id,
                     reason=feedback or "approved by user",
-                    event_type=EVENT_STAGE_COMPLETED,
+                    event_type=EVENT_STAGE_COMPLETED if not remaining_items else None,
                 )
+                if remaining_items:
+                    self._transition_stage(
+                        stage,
+                        run.project_id,
+                        StageStatus.READY,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=feedback or "continuing remaining stage work items",
+                    )
             return approval, self._store.get_workflow_run(run.workflow_id) or run
 
         if decision == ApprovalStatus.REJECTED:
