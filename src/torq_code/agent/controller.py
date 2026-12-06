@@ -572,7 +572,7 @@ class AgentController:
                 completed_count = sum(1 for t in checklist_tracker.tasks if t.status == TaskStatus.COMPLETED)
                 remaining_count = sum(1 for t in checklist_tracker.tasks if t.status != TaskStatus.COMPLETED)
                 state.final_report = (
-                    "TORQ CODE    Paused by you\n\n"
+                    "TORQ STUDIO    Paused by you\n\n"
                     "Execution has been paused. Your completed work, checklist\n"
                     "and unapproved changes have been saved.\n\n"
                     'Type "continue" to resume from the last checkpoint.'

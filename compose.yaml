@@ -1,4 +1,4 @@
-name: torq-code
+name: torq-studio
 
 services:
   # Web Dashboard Service (Development & Production)
@@ -6,8 +6,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: torq-code:latest
-    container_name: torq-code-ui
+    image: torq-studio:latest
+    container_name: torq-studio-ui
     profiles: ["dev", "ui"]
     ports:
       - "${TORQ_PORT:-8080}:8000"
@@ -27,8 +27,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: torq-code:latest
-    container_name: torq-code-cli
+    image: torq-studio:latest
+    container_name: torq-studio-cli
     profiles: ["cli"]
     environment:
       - OLLAMA_BASE_URL=http://host.docker.internal:11434

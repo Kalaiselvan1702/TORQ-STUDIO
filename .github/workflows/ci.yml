@@ -1,4 +1,4 @@
-name: TORQ CODE CI
+name: TORQ STUDIO CI
 
 on:
   push:
@@ -69,8 +69,8 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
-          tags: torq-code:latest
+          tags: torq-studio:latest
 
       - name: Verify Container CLI Healthcheck
         run: |
-          docker run --rm torq-code:latest doctor
+          docker run --rm torq-studio:latest doctor

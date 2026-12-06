@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "torq-code"
+name = "torq-studio"
 version = "0.1.0"
-description = "TORQ CODE — Local-first AI coding agent"
+description = "TORQ STUDIO — Local-first Agentic Software Factory"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -36,10 +36,11 @@ dev = [
 ]
 
 [project.scripts]
+torq-studio = "torq_studio.cli:app"
 torq = "torq_code.cli.app:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/torq_code"]
+packages = ["src/torq_studio", "src/torq_code"]
 
 [tool.ruff]
 target-version = "py311"

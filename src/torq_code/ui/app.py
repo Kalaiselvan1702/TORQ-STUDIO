@@ -345,7 +345,7 @@ try:
     root.focus_force()
 except Exception:
     pass
-folder = filedialog.askdirectory(initialdir=init_dir, title="TORQ CODE — Select Project Folder")
+folder = filedialog.askdirectory(initialdir=init_dir, title="TORQ STUDIO — Select Project Folder")
 root.destroy()
 if folder:
     sys.stdout.write(str(Path(folder).resolve()))
@@ -527,7 +527,7 @@ def create_ui_app(
         except Exception:
             pass
 
-    app = FastAPI(title="TORQ CODE Dashboard", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="TORQ STUDIO Dashboard", version="0.1.0", lifespan=lifespan)
     static_dir = Path(__file__).parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -737,7 +737,7 @@ def create_ui_app(
         """Serve the dashboard web UI with injected CSRF token and HttpOnly session cookie."""
         html_file = Path(__file__).parent / "index.html"
         if not html_file.exists():
-            content = "<h1>TORQ CODE</h1>"
+            content = "<h1>TORQ STUDIO</h1>"
         else:
             content = html_file.read_text(encoding="utf-8").replace("__TORQ_API_TOKEN__", api_token, 1)
         resp = HTMLResponse(content=content)
@@ -1073,7 +1073,7 @@ def create_ui_app(
         try:
             target.mkdir(parents=False, exist_ok=False)
             readme = target / "README.md"
-            readme.write_text(f"# {clean_name}\n\nProject initialized with TORQ CODE.\n", encoding="utf-8")
+            readme.write_text(f"# {clean_name}\n\nProject initialized with TORQ STUDIO.\n", encoding="utf-8")
         except HTTPException:
             raise
         except Exception as e:
@@ -1944,7 +1944,7 @@ def create_ui_app(
                 logger.info("Task execution for run %s was paused.", run_id)
                 state.set_phase(RunPhase.PAUSED)
                 state.final_report = (
-                    "TORQ CODE    Paused by you\n\n"
+                    "TORQ STUDIO    Paused by you\n\n"
                     "Execution has been paused. Your completed work, checklist\n"
                     "and unapproved changes have been saved.\n\n"
                     'Type "continue" to resume from the last checkpoint.'

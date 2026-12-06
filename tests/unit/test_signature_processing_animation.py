@@ -20,7 +20,7 @@ def test_in_progress_card_dom_structure():
     assert 'id="torq-processing-canvas"' in content
     assert 'id="torq-processing-static"' in content
     assert 'id="progress-status-text"' in content
-    assert "TORQ CODE" in content
+    assert "TORQ STUDIO" in content
     # Cardless design: no card container styles
     assert "bg-surface-card" not in content.split('id="in-progress-card"')[1].split('id="input-capsule"')[0]
     # No enclosing ring in static SVG fallback

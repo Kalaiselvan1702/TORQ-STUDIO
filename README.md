@@ -1,131 +1,136 @@
-# TORQ CODE — Local-First Autonomous AI Coding Agent
+# TORQ STUDIO — Local-First Agentic Software Factory
 
-**TORQ CODE** is a local-first, model-directed autonomous coding agent engineered for controlled software inspection, multi-step planning, constrained file editing, isolated Docker sandbox verification, and resilient multi-provider LLM inference across both cloud and offline local runtimes.
+**TORQ STUDIO** (AIVER Mentorship Programme — Project 2) extends the single-agent coding foundation inherited from TORQ CODE into a modular, human-governed **Agentic Software Factory**.
 
-It implements the complete autonomous engineering lifecycle:
-
-> **Understand → Reason → Plan → Select Tools → Execute → Observe → Correct → Validate → Deliver**
-
----
-
-## Core Architecture
-
-```mermaid
-flowchart TB
-    UI["Web Dashboard (FastAPI + SSE + Offline Vendor Assets)"] --> CTRL["AgentController"]
-    CLI["Typer CLI (torq run / ask / plan / chat / ui / doctor / init)"] --> CTRL
-    CTRL --> CONST["TaskConstraints & Prompt Guardrails"]
-    CTRL --> MEM["WorkingMemory, SQLiteSessionStore & RunCheckpoints"]
-    CTRL --> GW["ModelGateway (CircuitBreaker + ErrorClassifier + Sticky Routing)"]
-    CTRL --> REG["ToolRegistry (17 Schema-Validated Tools)"]
-    GW --> GROQ["GroqProvider (gpt-oss-120b, qwen3.8-27b)"]
-    GW --> GEMINI["GeminiProvider (gemini-3.8-flash)"]
-    GW --> OLLAMA["OllamaProvider + OllamaRuntimeManager (qwen2.5-coder:7b)"]
-    REG --> FS["Workspace Boundary & Secret Filtering"]
-    REG --> SNAP["WorkspaceSnapshotManager (Staging & Diffs)"]
-    REG --> SBX["DockerSandboxManager (--network none, Read-Only Root, PID/Mem/CPU Caps)"]
-```
+> **Current Implementation Status (Phase 1 — Foundation & Identity):**  
+> Phase 0 (Foundation Audit & Safe Cleanup) and Phase 1 (Application Identity, `torq_studio` Package Foundation, Studio Configuration, CLI Entrypoints, and Storage Path Foundation) are implemented.  
+> **Transparency Note:** The multi-agent runtime (`BaseAgent`, `AgentRegistry`), `FactoryOrchestrator`, SQLite workflow/artifact schema (`~/.torq/studio.db`), the 8 specialist SDLC agents, controlled parallelism, and the Factory Workbench UI views are **planned for Phases 2–9** and are **not yet implemented**. All inherited single-agent capabilities (`Ask` / `Plan` / `Agent` modes, multi-provider gateway, Docker sandbox, snapshot staging, and Web Dashboard) are live and operational.
 
 ---
 
-## Package Layout (`src/torq_code/`)
+## Project 2 Objective & Vision
 
-| Package | Responsibility | Key Modules |
+TORQ STUDIO coordinates specialized AI agents through a deterministic orchestration framework to move software projects (both greenfield briefs and existing repositories) across the Software Development Lifecycle:
+
+1. **Requirements Analysis** (`RequirementsAnalystAgent` — planned Phase 4)
+2. **Solution Architecture** (`SolutionArchitectAgent` — planned Phase 4)
+3. **Engineering Planning** (`EngineeringPlannerAgent` — planned Phase 4)
+4. **Software Development** (`DeveloperAgent` — planned Phase 5)
+5. **Code Review** (`CodeReviewerAgent` — planned Phase 6)
+6. **Quality Assurance & Testing** (`QAEngineerAgent` — planned Phase 6)
+7. **Debugging & Defect Resolution** (`DebuggerAgent` — planned Phase 6)
+8. **Documentation & Final Delivery** (`DocumentationAgent` — planned Phases 6–7)
+
+Agents will collaborate via structured, versioned artifacts and human-in-the-loop approval gates rather than unrestricted chat history sharing.
+
+---
+
+## Current Architecture & Package Layout
+
+TORQ STUDIO uses a dual-package modular monolith layout inside `src/`:
+
+| Package | Status | Responsibility |
 |---|---|---|
-| `agent/` | Execution state machine, JSON action protocol, working memory, task constraints, checkpoints, SSE broadcaster | `controller.py`, `action_protocol.py`, `constraints.py`, `memory.py`, `checkpoint.py`, `state.py`, `events.py`, `checklist.py` |
-| `gateway/` | Provider-neutral contracts, 4-model registry, circuit breaker, error taxonomy, cascade/sticky routing | `model_gateway.py`, `model_registry.py`, `circuit_breaker.py`, `error_classifier.py`, `contracts.py` |
-| `providers/` | Provider adapters and local Ollama daemon lifecycle management | `groq_provider.py`, `gemini_provider.py`, `ollama_provider.py`, `ollama_runtime.py`, `base.py` |
-| `tools/` | Central `ToolRegistry` and 17 permission-classified tools (`read_only`, `controlled_write`, `dangerous`, `validation`) | `registry.py`, `filesystem.py`, `mutations.py`, `testing.py` |
-| `execution/` | Hardened ephemeral Docker sandbox, health/orphan cleanup, safe process launching, packaged Dockerfile | `sandbox.py`, `docker_manager.py`, `process.py`, `contracts.py`, `sandbox.Dockerfile` |
-| `workspace/` | Traversal/junction/symlink confinement, secret filtering, isolated staging snapshots, watchdog watcher | `__init__.py`, `snapshot.py`, `watcher.py` |
-| `ui/` | Localhost-bound FastAPI + SSE server, SQLite session store with secret scrubbing, vendored offline dashboard | `app.py`, `session_store.py`, `index.html`, `static/vendor/*` |
-| `config/` | Typed Pydantic settings & `.env.example` template | `settings.py`, `__init__.py`, `.env.example` |
-| `cli/` | Typer command entrypoint (`torq`) | `__init__.py`, `app.py` |
+| `src/torq_studio/` | **Active (Phase 1)** | Studio package identity (`__init__.py`), typed `StudioSettings` & validated storage paths (`config.py`), structured `StudioError` hierarchy (`errors.py`), secret-redacting logging (`logging.py`), and `torq-studio` CLI (`cli.py`). |
+| `src/torq_code/` | **Active (Inherited Infrastructure)** | `ModelGateway` & `ModelRegistry` (`gateway/`), Gemini/Groq/Ollama providers (`providers/`), 17-tool `ToolRegistry` (`tools/`), ephemeral `DockerSandboxManager` (`execution/`), path confinement & Manifest v2 snapshots (`workspace/`), FastAPI + SSE dashboard (`ui/`), legacy `AgentController` (`agent/`), and `torq` compatibility CLI (`cli/`). |
+
+### Planned Storage Separation
+- **Inherited Session DB:** `~/.torq/sessions.db` (single-agent chat history)
+- **Studio Factory DB (path configured; schema in Phase 3):** `~/.torq/studio.db`
+- **Workspace Exported Artifacts (path validated; writers in Phases 3–7):** `<workspace>/.torq/artifacts/<workflow_id>/`
 
 ---
 
-## Integrated Four-Model Support
+## Technology Stack
 
-| Order | Provider | Display Name | Model ID | Credential Env | Notes |
-| :---: | :--- | :--- | :--- | :--- | :--- |
-| **1** | Groq | Groq GPT-OSS 120B | `openai/gpt-oss-120b` | `GROQ_API_KEY` | Primary high-throughput cloud inference with native tool calling |
-| **2** | Groq | Groq Qwen 3.8 27B | `qwen/qwen3.8-27b` | `GROQ_QWEN_API_KEY` | Dual-mode reasoning (`parsed` / stripped) with dedicated credential isolation |
-| **3** | Google Gemini | Gemini 3.8 Flash | `gemini-3.8-flash` | `GEMINI_API_KEY` | Fail-fast quota detection (`HttpRetryOptions(attempts=1)` + `retryDelay` parsing) |
-| **4** | Ollama (Local) | Ollama Qwen2.5-Coder 7B | `qwen2.5-coder:7b` | *None (Local)* | Zero-egress offline local inference via `OllamaRuntimeManager` |
-
-**Failover & Privacy Controls:**
-- Cloud providers are gated by `ALLOW_CLOUD_INFERENCE` and `ALLOW_CLOUD_CODE_CONTEXT` (`contains_code_context` enforcement in `ModelGateway`).
-- `ErrorAction.SURFACE` (`ProviderSafetyRefusalError`) never fails over across providers.
-- Quota/transient outages automatically trip per-provider thread-safe `CircuitBreaker` instances (with single-probe `HALF_OPEN` acquisition) and cascade while preserving conversation history and recording `requested_provider`, `requested_model`, `provider`, `model`, `fallback_used`, and `fallback_reason`.
+- **Runtime & Configuration:** Python `>=3.11` (verified on `3.13.12`), Pydantic v2, `pydantic-settings`, `python-dotenv`, `structlog` / stdlib logging, Hatchling.
+- **API & UI:** FastAPI, Uvicorn, Server-Sent Events (SSE), Typer, Rich, and vendored offline UI assets (Tailwind CSS, DOMPurify, Marked, Highlight.js, FontAwesome).
+- **Inference Gateways:** Google Gemini (`google-genai`), Groq (`groq`), and local zero-egress Ollama (`httpx` + `OllamaRuntimeManager`).
+- **Isolation & Testing:** Docker (`torq-sandbox:latest`), SQLite WAL mode, `watchdog`, `pytest`, `pytest-asyncio`, `respx`, `ruff`, `mypy`.
 
 ---
 
-## Quickstart & Installation
+## Setup & Local Development
 
-### Requirements
-- Python `>=3.11` (verified on Python `3.13.12` on Windows)
-- Docker Desktop / Engine (for isolated `run_pytest` and `run_python_compile` verification)
-- Optional: Ollama (`qwen2.5-coder:7b`) for offline local execution, Node.js (for JS syntax checks)
+### Prerequisites
+- Python `>=3.11`
+- Docker Desktop / Engine (required for isolated `run_pytest` and `run_python_compile` sandbox validation)
+- Node.js (optional, for frontend JS syntax check `node --check`)
+- Ollama (optional, for offline local inference)
 
-### Clean Installation
+### Installation
 
-```bash
-# 1. Create and activate a virtual environment
+```powershell
+# 1. Create and activate virtual environment
 python -m venv .venv
-.venv\Scripts\activate      # Windows PowerShell/CMD
-# source .venv/bin/activate # Linux/macOS
+.\.venv\Scripts\activate
 
-# 2. Install TORQ CODE (or .[dev] for test tooling)
+# 2. Install TORQ STUDIO in editable mode with dev dependencies
 pip install -e ".[dev]"
 
-# 3. Initialize a target project directory (.env from packaged template)
-torq init path/to/your_project
+# 3. Verify Studio CLI and environment readiness
+torq-studio --version
+torq-studio doctor
+```
 
-# 4. Build the hardened sandbox image (or let DockerHealthManager locate packaged sandbox.Dockerfile)
-docker build -t torq-sandbox:latest -f src/torq_code/execution/sandbox.Dockerfile .
+Legacy single-agent CLI compatibility (`torq --help`, `torq run`, `torq ask`, `torq plan`, `torq chat`, `torq ui`) remains fully functional during the migration.
 
-# 5. Check providers, Ollama, and Docker readiness
-torq doctor
+### Environment Configuration
+
+Copy `.env.example` to `.env` in your project or workspace root (`torq-studio init <path>`). All cloud inference flags default to secure local-only values:
+
+```env
+ALLOW_CLOUD_INFERENCE=false
+ALLOW_CLOUD_CODE_CONTEXT=false
+ALLOW_PAID_PROVIDERS=false
+MAX_CONCURRENT_DEVELOPERS=1
+```
+
+API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `GROQ_QWEN_API_KEY`) stay strictly backend-side, are marked `repr=False`, are masked in `config` / `/api/status`, and are scrubbed before persistence or logging.
+
+---
+
+## Running Dashboard & Tests
+
+```powershell
+# Launch the TORQ STUDIO Web Dashboard
+torq-studio ui --workspace path\to\project --port 8000 --open
+
+# Run unit & integration tests (start Docker Desktop first for E2E sandbox tests)
+pytest tests/unit tests/integration -v --tb=short
+
+# Static & packaging verification
+python -m compileall -q src tests
+ruff check src/torq_studio tests/unit/test_phase1_studio_foundation.py
+mypy src/torq_studio
+pip check
 ```
 
 ---
 
-## Usage (CLI & Web Dashboard)
+## Security Model
 
-```bash
-# Launch the local web dashboard (opens browser once TCP socket is ready)
-torq ui --workspace path/to/your_project --port 8000 --open
-
-# Execute an autonomous coding task with interactive/automatic snapshot approval
-torq run "Fix bug in invoice.py and verify with pytest" --workspace path/to/your_project
-
-# Read-only architecture Q&A
-torq ask "Explain how ModelGateway routes failover requests" --workspace .
-
-# Structured implementation planning (zero workspace mutations)
-torq plan "Add caching to repository layer" --workspace .
-
-# Interactive multi-turn terminal REPL (/help, /apply, /discard, /approve)
-torq chat --workspace path/to/your_project
-```
+- **Workspace Confinement:** Canonical path checks reject `..` traversal, Windows drive/UNC/ADS escapes, symlinks, NTFS junctions, and secret files (`.env*`, `.pem`, `.key`, `.ssh/`).
+- **Snapshot Isolation:** Workspace mutations run under `.torq/snapshots/<run_id>/` until explicitly approved.
+- **Hardened Docker Sandbox:** Ephemeral `torq-sandbox:latest` runs with `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, UID `1000:1000`, and memory/CPU/PID limits. Host fallback execution of untrusted code is strictly blocked.
+- **Dashboard Security:** Localhost origin checks, per-session cryptographic `X-TORQ-Token` & `HttpOnly; SameSite=Strict` cookies, security headers, and zero external CDNs.
 
 ---
 
-## Security & Sandbox Protections
+## 11-Phase Development Roadmap
 
-- **Workspace Confinement (`workspace/__init__.py`):** Canonical relative path resolution, null-byte and Windows drive/UNC/ADS blocking, `followlinks=False` traversal, NTFS junction and symlink detection (`is_symlink_or_junction()`), and secret file filtering (`.env*` including trailing space/dot normalization, `.pem`, `.key`, `.ssh/`, etc.).
-- **Snapshot Staging (`workspace/snapshot.py`):** Agent mutations run against `.torq/snapshots/<run_id>/` backed by a v2 `.torq_meta/manifest.json` baseline inventory until explicitly approved (`Approve & Apply`), protecting concurrent user files and uncopied binaries (`>10MB`).
-- **Docker Sandbox (`execution/sandbox.py`):** Ephemeral containers run with `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user 1000:1000`, `--network none`, `--tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m`, `--memory`, `--memory-swap`, `--cpus`, `--pids-limit`, `stdin=DEVNULL`, `torq.sandbox=true` labels, bounded 256 KB stream capture, and `asyncio.shield` cleanup + orphan reaping.
-- **Dashboard Hardening (`ui/app.py`, `ui/index.html`, `ui/session_store.py`):** Localhost origin check (IPv4 + bracketed `[::1]`), per-session cryptographic `X-TORQ-Token` & `HttpOnly; SameSite=Strict` cookie auth, security response headers (`nosniff`, `DENY`, `no-referrer`), local vendored assets (DOMPurify, Marked, Highlight.js, Tailwind CSS, FontAwesome — zero external CDNs), and SQLite WAL mode with deterministic handle closing, corrupt DB recovery, and secret scrubbing.
+| Phase | Scope | Status |
+|---|---|---|
+| **0** | Foundation Audit, Project 1 Archiving, Fixtures & Baseline Fix | **Complete** |
+| **1** | TORQ STUDIO Identity, `src/torq_studio/` Foundation, Packaging & CLI | **Complete** |
+| **2** | Agent Runtime (`BaseAgent`, `AgentRegistry`, Permission Profiles & Contracts) | Planned |
+| **3** | Factory Orchestrator, Workflow State Machine & `~/.torq/studio.db` Persistence | Planned |
+| **4** | Requirements, Architecture & Planning Specialist Agents | Planned |
+| **5** | Developer Agent & Safe Task-Scoped Workspace Execution | Planned |
+| **6** | Code Reviewer, QA Engineer, Debugger & Documentation Agents | Planned |
+| **7** | End-to-End Sequential SDLC Integration | Planned |
+| **8** | Controlled Multi-Agent Parallelism & File Ownership | Planned |
+| **9** | Factory Workbench UI/UX Transformation | Planned |
+| **10** | Hardening, E2E Verification & Project 2 Submission | Planned |
 
----
-
-## Verification Status (`v0.2.0` Remediation Baseline)
-
-- **Automated Unit & Integration Suite:** `289 passed` (`0` failed, `0` skipped) via `pytest tests/unit tests/integration -v --tb=short` (including `7/7` live Docker sandbox E2E tests and `test_phase1_to_3_cloud_ollama_ui.py`).
-- **Cloud Inference, Windows Process Control & UI Polish:** Verified per-provider `sync_settings()` propagation, zero-token metadata probing + truthful readiness states (`Configured`, `Reachable`, `Rate Limited`, `Quota Exhausted`), elimination of silent cross-model switching and `DETACHED_PROCESS` Win32 console allocation (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `STARTUPINFO(SW_HIDE)`), single-instance `OllamaRuntimeManager` locking, and clean Model Selector cards with zero environment-variable or URL leaks.
-- **17-Tool Registry Check:** `17/17` tools executed in an isolated temp workspace plus negative checks for approval gating and `.env` read blocking.
-- **Packaging & Clean Venv:** Wheel (`torq_code-0.1.0-py3-none-any.whl`) verified in a fresh virtual environment (`pip check`, `compileall`, `torq init`, `torq doctor`, packaged `sandbox.Dockerfile`, `.env.example`, and `ui/static/vendor/*` verified via `importlib.resources`).
-- **Live End-to-End Demonstrations (`10/10` Passed):** Multi-file Python generation, HTML/CSS/JS app generation, constrained modification preserving unrelated files, bug diagnosis + Docker repair loop, Plan-to-Approval API handoff, tool error recovery, live provider failover (`gemini -> groq` & `gemini -> ollama`) preserving conversation context, SQLite & paused snapshot persistence across simulated restart, hardened Docker network denial & diff capture, and headless browser-driven live Uvicorn dashboard workflow (`docs/reports/evidence/demo10_live_dashboard.png`).
-
-See [docs/PROJECT_1_TECHNICAL_REPORT.md](docs/PROJECT_1_TECHNICAL_REPORT.md) for the complete architecture, implementation log, security audit outcomes (`AUD-01`–`AUD-21`), and experimental evaluation.
+Historical Project 1 documentation is preserved under `docs/archive/project1/`.

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="torq-api-token" content="__TORQ_API_TOKEN__">
-  <title>TORQ CODE — Autonomous Local Coding Agent</title>
+  <title>TORQ STUDIO — Agentic Software Factory</title>
   <script>
     (function () {
       const originalFetch = window.fetch.bind(window);
@@ -231,12 +231,12 @@
 </head>
 <body class="bg-canvas text-text-primary flex flex-col h-screen overflow-hidden font-sans antialiased selection:bg-slate-700/40 selection:text-white">
 
-  <!-- Top Minimal Application Chrome (Exclusive TORQ CODE Brand) -->
+  <!-- Top Minimal Application Chrome (Exclusive TORQ STUDIO Brand) -->
   <header class="h-11 bg-canvas border-b border-white/[0.05] px-3.5 flex items-center justify-between shrink-0 select-none text-xs text-text-muted z-30">
     <!-- Left Area: Brandmark + Sidebar Toggle + Workspace Context -->
     <div class="flex items-center space-x-3">
       <!-- Minimal Geometric TORQ Monogram -->
-      <div onclick="startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none" title="TORQ CODE Home">
+      <div onclick="startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none" title="TORQ STUDIO Home">
         <div class="w-6 h-6 rounded-md bg-gradient-to-br from-slate-900 to-slate-800 border border-white/10 flex items-center justify-center text-accent-steel shadow-sm">
           <svg width="16" height="16" viewBox="0 0 48 48" fill="none" aria-label="TORQ logo">
             <path d="M24 6L38 14V34L24 42L10 34V14L24 6Z" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round"/>
@@ -245,7 +245,7 @@
           </svg>
         </div>
         <span class="font-semibold text-text-primary tracking-tight text-[13px]">
-          TORQ <span class="text-accent-steel font-normal">CODE</span>
+          TORQ <span class="text-accent-steel font-normal">STUDIO</span>
         </span>
         <span class="text-[9px] text-text-muted font-mono px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]">v0.1.0</span>
       </div>
@@ -382,7 +382,7 @@
 
       <!-- Sidebar Footer: Settings & Docker Sandbox Status -->
       <div class="p-3 border-t border-white/[0.04] bg-sidebar flex items-center justify-between text-xs text-text-muted">
-        <button onclick="openConfigModal()" title="TORQ CODE Settings & Health" class="flex items-center space-x-2 text-text-muted hover:text-white transition">
+        <button onclick="openConfigModal()" title="TORQ STUDIO Settings & Health" class="flex items-center space-x-2 text-text-muted hover:text-white transition">
           <i class="fa-solid fa-gear text-xs"></i>
           <span class="text-[11px] font-sans">Settings</span>
         </button>
@@ -400,7 +400,7 @@
       <!-- Conversation Scroll Stream -->
       <div id="chat-stream" class="flex-1 overflow-y-auto px-4 py-8 space-y-6 flex flex-col justify-between">
         
-        <!-- Official TORQ CODE Center Empty State -->
+        <!-- Official TORQ STUDIO Center Empty State -->
         <div id="welcome-container" class="flex-1 flex flex-col items-center justify-center -mt-10 select-none transition-opacity duration-200">
           
           <!-- Original TORQ Geometric Emblem -->
@@ -421,10 +421,10 @@
 
           <!-- Clean Welcome Typography -->
           <h1 class="text-2xl font-normal text-white tracking-tight text-center px-4">
-            Welcome to TORQ CODE
+            Welcome to TORQ STUDIO
           </h1>
           <p class="text-xs text-text-muted mt-1.5 font-sans text-center">
-            Autonomous local coding agent with model-directed execution
+            Local-first Agentic Software Factory &amp; engineering workbench
           </p>
 
         </div>
@@ -465,7 +465,7 @@
 
           <!-- Brand Header Row -->
           <div class="flex items-center space-x-2">
-            <span class="font-sans font-semibold text-xs tracking-wider text-white uppercase">TORQ CODE</span>
+            <span class="font-sans font-semibold text-xs tracking-wider text-white uppercase">TORQ STUDIO</span>
             <span class="w-1.5 h-1.5 rounded-full bg-accent-sky animate-pulse"></span>
             <span id="progress-mode-label" class="text-[11px] font-mono text-accent-steel uppercase tracking-wider">Agent</span>
           </div>
@@ -969,7 +969,7 @@
       <div class="flex items-center justify-between pb-2 border-b border-white/[0.06] shrink-0">
         <span class="text-sm font-semibold text-text-primary flex items-center space-x-2">
           <i class="fa-solid fa-sliders text-accent-steel"></i>
-          <span>TORQ CODE Configuration & Health</span>
+          <span>TORQ STUDIO Configuration & Health</span>
         </span>
         <button onclick="closeConfigModal()" class="text-text-muted hover:text-white p-1">✕</button>
       </div>
@@ -1927,7 +1927,7 @@
         <div class="bg-surface-card border border-white/[0.08] rounded-2xl p-4 text-xs shadow-lg space-y-3">
           <div class="flex items-center space-x-2 text-text-muted font-medium">
             <span class="w-2 h-2 rounded-full bg-accent-amber"></span>
-            <span class="text-text-primary font-bold">TORQ CODE</span>
+            <span class="text-text-primary font-bold">TORQ STUDIO</span>
             <span class="text-[10px] text-accent-amber font-mono" title="Stopped by you">Paused by you</span>
             <span class="hidden">Stopped by you</span>
           </div>
@@ -1973,7 +1973,7 @@
         <div class="bg-surface-card border border-white/[0.08] rounded-2xl p-4 text-xs shadow-lg space-y-2">
           <div class="flex items-center space-x-2 text-text-muted font-medium">
             <span class="w-2 h-2 rounded-full bg-slate-500"></span>
-            <span class="text-text-primary">TORQ CODE</span>
+            <span class="text-text-primary">TORQ STUDIO</span>
             <span class="text-[10px] text-text-muted font-mono">Cancelled</span>
           </div>
           <p class="text-text-secondary leading-relaxed">Execution was cancelled. Any unapproved changes in isolated sandbox snapshots have been discarded.</p>
@@ -2841,7 +2841,7 @@
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none">
               <path d="M12 2L4 6.5V17.5L12 22L20 17.5V6.5L12 2Z" stroke="#9BB8D5" stroke-width="2"/>
             </svg>
-            <span class="font-medium text-text-primary">TORQ CODE</span>
+            <span class="font-medium text-text-primary">TORQ STUDIO</span>
             ${isActualFallback ? `
               <span class="text-[10px] text-accent-amber font-mono bg-accent-amber/10 px-1.5 py-0.5 rounded border border-accent-amber/20" title="Fallback from ${escapeHtml(getModelDisplayName(response.requested_model) || 'Primary')}: ${escapeHtml(response.fallback_reason || '')}">
                 ${escapeHtml(getModelDisplayName(response.requested_model) || 'Primary')} → Fallback: ${escapeHtml(getModelDisplayName(response.active_model) || 'Local')}

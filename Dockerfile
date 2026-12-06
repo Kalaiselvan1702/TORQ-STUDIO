@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for TORQ CODE Application
+# Multi-stage Dockerfile for TORQ STUDIO Application
 # Stage 1: Builder
 FROM python:3.11-slim AS builder
 
@@ -40,7 +40,7 @@ WORKDIR /workspace
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD torq doctor || exit 1
+  CMD torq-studio doctor || exit 1
 
-ENTRYPOINT ["torq"]
+ENTRYPOINT ["torq-studio"]
 CMD ["doctor"]

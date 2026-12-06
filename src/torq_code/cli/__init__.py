@@ -28,7 +28,7 @@ if sys.platform == "win32":
 
 app = typer.Typer(
     name="torq",
-    help=f"{__app_name__} — Local-first AI coding agent",
+    help=f"{__app_name__} — Local-first Agentic Software Factory (compatibility CLI)",
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
@@ -51,7 +51,7 @@ def main(
         False, "--version", "-V", help="Show version and exit.", callback=_version_callback
     ),
 ) -> None:
-    """TORQ CODE — Local-first AI coding agent."""
+    """TORQ STUDIO — Compatibility CLI for inherited single-agent commands."""
 
 
 @app.command()
@@ -208,7 +208,7 @@ def config_show() -> None:
     settings = Settings()
     safe = settings.get_safe_display()
 
-    table = Table(title="TORQ CODE Configuration", box=box.SIMPLE)
+    table = Table(title="TORQ STUDIO Configuration", box=box.SIMPLE)
     table.add_column("Setting", style="bold")
     table.add_column("Value")
 
@@ -530,7 +530,7 @@ def chat(
 def init(
     path: str = typer.Argument(".", help="Project path to initialize"),
 ) -> None:
-    """Initialize TORQ CODE configuration for a workspace."""
+    """Initialize TORQ STUDIO configuration for a workspace."""
     from pathlib import Path as _Path
     import shutil
 
@@ -559,7 +559,7 @@ def ui(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace path"),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Automatically open default browser"),
 ) -> None:
-    """Launch the TORQ CODE visual Web Dashboard."""
+    """Launch the TORQ STUDIO visual Web Dashboard."""
     import socket
     import threading
     import time

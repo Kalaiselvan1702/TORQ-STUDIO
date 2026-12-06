@@ -21,7 +21,7 @@ def test_ui_index_html(test_client):
     response = test_client.get("/")
     assert response.status_code == 200
     assert "TORQ" in response.text
-    assert "CODE" in response.text
+    assert "STUDIO" in response.text
 
 
 def test_ui_status_api(test_client):
