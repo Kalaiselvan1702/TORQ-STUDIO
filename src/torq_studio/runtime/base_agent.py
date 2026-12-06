@@ -1,0 +1,403 @@
+"""Reusable abstract BaseAgent execution lifecycle for TORQ STUDIO."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
+
+from torq_code.errors import ProviderError
+from torq_code.gateway import ConversationMessage, MessageRole
+from torq_studio.errors import AgentExecutionError
+from torq_studio.runtime.budget import BudgetExhaustedError, BudgetTracker, ExecutionTimeoutError
+from torq_studio.runtime.context_builder import AgentContextBuilder
+from torq_studio.runtime.contracts import (
+    AgentContext,
+    AgentDefinition,
+    AgentErrorDetail,
+    AgentExecutionResult,
+    AgentInvocation,
+    AgentStatus,
+    ValidationResult,
+    ValidationStatus,
+    _utc_now,
+)
+from torq_studio.runtime.events import (
+    EVENT_CONTEXT_PREPARED,
+    EVENT_EXECUTION_CANCELLED,
+    EVENT_EXECUTION_COMPLETED,
+    EVENT_EXECUTION_FAILED,
+    EVENT_EXECUTION_STARTED,
+    EVENT_OUTPUT_REPAIRED,
+    EVENT_OUTPUT_VALIDATION_FAILED,
+    EVENT_OUTPUT_VALIDATION_STARTED,
+    StudioEventEmitter,
+)
+from torq_studio.runtime.executor import AgentExecutor, ExecutionCancelledError, ExecutorOutcome
+from torq_studio.runtime.permissions import ToolAuthorizationError
+from torq_studio.runtime.validator import StructuredOutputValidator, _validate_against_json_schema
+
+if TYPE_CHECKING:
+    import asyncio
+
+    from pydantic import BaseModel
+
+    from torq_code.agent.constraints import TaskConstraints
+    from torq_studio.config import StudioSettings
+
+
+class BaseAgent(ABC):
+    """Abstract base execution contract shared by all TORQ STUDIO specialist agents."""
+
+    input_model: type[BaseModel] | None = None
+    output_model: type[BaseModel] | None = None
+
+    def __init__(
+        self,
+        definition: AgentDefinition,
+        executor: AgentExecutor,
+        settings: StudioSettings,
+        *,
+        context_builder: AgentContextBuilder | None = None,
+        validator: StructuredOutputValidator | None = None,
+        emitter: StudioEventEmitter | None = None,
+    ) -> None:
+        self.definition = definition
+        self.executor = executor
+        self.settings = settings
+        self.context_builder = context_builder or AgentContextBuilder()
+        self.validator = validator or StructuredOutputValidator()
+        self.emitter = emitter or StudioEventEmitter()
+
+    def validate_input(self, invocation: AgentInvocation) -> list[str]:
+        """Validate ``invocation.input_payload`` against ``definition.input_schema``."""
+        errors = _validate_against_json_schema(
+            invocation.input_payload,
+            self.definition.input_schema,
+            reject_unknown_fields=False,
+        )
+        if not errors and self.input_model is not None:
+            try:
+                self.input_model.model_validate(invocation.input_payload)
+            except Exception as exc:
+                errors.append(str(exc))
+        return errors
+
+    def prepare_context(
+        self,
+        invocation: AgentInvocation,
+        budget_tracker: BudgetTracker,
+    ) -> AgentContext:
+        """Construct bounded, provenance-tracked ``AgentContext``."""
+        return self.context_builder.build(
+            self.definition,
+            invocation,
+            budget_tracker.budget,
+        )
+
+    @abstractmethod
+    def build_messages(self, context: AgentContext) -> list[ConversationMessage]:
+        """Convert prepared context into provider-neutral conversation messages."""
+        user_prompt = self.context_builder.render_user_prompt(context, self.definition)
+        return [
+            ConversationMessage(role=MessageRole.SYSTEM, content=context.system_instructions),
+            ConversationMessage(role=MessageRole.USER, content=user_prompt),
+        ]
+
+    def validate_output(
+        self,
+        raw_output: str | None,
+        *,
+        repaired: bool = False,
+    ) -> ValidationResult:
+        """Validate raw model text against ``definition.output_schema``."""
+        return self.validator.validate(
+            raw_output,
+            self.definition.output_schema,
+            pydantic_model=self.output_model,
+            repaired=repaired,
+        )
+
+    def handle_error(
+        self,
+        exc: Exception,
+    ) -> tuple[AgentStatus, AgentErrorDetail]:
+        """Map runtime exceptions into deterministic terminal ``AgentStatus`` & error detail."""
+        if isinstance(exc, ExecutionCancelledError):
+            return (
+                AgentStatus.CANCELLED,
+                AgentErrorDetail(code="execution_cancelled", message=str(exc), source="runtime"),
+            )
+        if isinstance(exc, ExecutionTimeoutError):
+            return (
+                AgentStatus.TIMED_OUT,
+                AgentErrorDetail(code="execution_timeout", message=str(exc), source="budget"),
+            )
+        if isinstance(exc, BudgetExhaustedError):
+            return (
+                AgentStatus.BUDGET_EXHAUSTED,
+                AgentErrorDetail(code="budget_exhausted", message=str(exc), source="budget"),
+            )
+        if isinstance(exc, ToolAuthorizationError):
+            return (
+                AgentStatus.AUTHORIZATION_FAILED,
+                AgentErrorDetail(
+                    code="tool_authorization_failed", message=str(exc), source="permissions"
+                ),
+            )
+        if isinstance(exc, ProviderError):
+            return (
+                AgentStatus.MODEL_FAILED,
+                AgentErrorDetail(
+                    code="provider_error",
+                    message=str(exc),
+                    retryable=exc.is_retryable,
+                    source="gateway",
+                ),
+            )
+        if isinstance(exc, AgentExecutionError):
+            return (
+                AgentStatus.MODEL_FAILED,
+                AgentErrorDetail(code="agent_execution_error", message=str(exc), source="runtime"),
+            )
+        return (
+            AgentStatus.MODEL_FAILED,
+            AgentErrorDetail(
+                code=type(exc).__name__,
+                message=str(exc),
+                source="runtime",
+            ),
+        )
+
+    async def execute(
+        self,
+        invocation: AgentInvocation,
+        *,
+        task_constraints: TaskConstraints | None = None,
+        cancellation_event: asyncio.Event | None = None,
+        approved_tools: bool = False,
+    ) -> AgentExecutionResult:
+        """Run the full 14-step controlled agent execution lifecycle."""
+        started_at = _utc_now()
+        effective_budget = self.definition.execution_budget.clamp_to_global(self.settings)
+        tracker = BudgetTracker(effective_budget)
+        outcome: ExecutorOutcome | None = None
+
+        self.emitter.emit(
+            invocation,
+            EVENT_EXECUTION_STARTED,
+            message=f"Agent '{self.definition.agent_id}' execution started",
+            data={"role": self.definition.role, "version": self.definition.version},
+        )
+
+        def _finish(
+            status: AgentStatus,
+            *,
+            raw_output: str | None = None,
+            validated_output: dict[str, Any] | None = None,
+            validation_status: ValidationStatus = ValidationStatus.NOT_RUN,
+            errors: list[AgentErrorDetail] | None = None,
+        ) -> AgentExecutionResult:
+            completed_at = _utc_now()
+            duration_ms = max(0.0, (completed_at - started_at).total_seconds() * 1000.0)
+            return AgentExecutionResult(
+                execution_id=invocation.execution_id,
+                agent_id=self.definition.agent_id,
+                status=status,
+                output=raw_output,
+                validated_output=validated_output,
+                started_at=started_at,
+                completed_at=completed_at,
+                duration_ms=duration_ms,
+                requested_provider=outcome.requested_provider if outcome else None,
+                requested_model=outcome.requested_model if outcome else None,
+                actual_provider=outcome.actual_provider if outcome else None,
+                actual_model=outcome.actual_model if outcome else None,
+                fallback_used=outcome.fallback_used if outcome else False,
+                fallback_reason=outcome.fallback_reason if outcome else None,
+                iterations_used=tracker.iterations_used,
+                tool_calls_used=tracker.tool_calls_used,
+                errors=errors or [],
+                validation_status=validation_status,
+            )
+
+        # 1. Verify identity & enabled status
+        if invocation.agent_id != self.definition.agent_id:
+            err = AgentErrorDetail(
+                code="agent_id_mismatch",
+                message=(
+                    f"Invocation agent_id '{invocation.agent_id}' does not match "
+                    f"'{self.definition.agent_id}'."
+                ),
+                source="runtime",
+            )
+            self.emitter.emit(
+                invocation, EVENT_EXECUTION_FAILED, message=err.message, data={"code": err.code}
+            )
+            return _finish(AgentStatus.AUTHORIZATION_FAILED, errors=[err])
+
+        if not self.definition.enabled:
+            err = AgentErrorDetail(
+                code="agent_disabled",
+                message=f"Agent '{self.definition.agent_id}' is disabled.",
+                source="registry",
+            )
+            self.emitter.emit(
+                invocation, EVENT_EXECUTION_FAILED, message=err.message, data={"code": err.code}
+            )
+            return _finish(AgentStatus.AUTHORIZATION_FAILED, errors=[err])
+
+        # 2. Validate input payload
+        input_errors = self.validate_input(invocation)
+        if input_errors:
+            details = [
+                AgentErrorDetail(code="input_validation_error", message=msg, source="validator")
+                for msg in input_errors
+            ]
+            self.emitter.emit(
+                invocation,
+                EVENT_EXECUTION_FAILED,
+                message="Input payload validation failed",
+                data={"errors": input_errors},
+            )
+            return _finish(AgentStatus.VALIDATION_FAILED, errors=details)
+
+        try:
+            # 3. Prepare bounded context & build messages
+            context = self.prepare_context(invocation, tracker)
+            ctx_msg = (
+                f"Prepared {len(context.items)} context items "
+                f"({context.total_chars} chars)"
+            )
+            self.emitter.emit(
+                invocation,
+                EVENT_CONTEXT_PREPARED,
+                message=ctx_msg,
+                data={
+                    "items_count": len(context.items),
+                    "total_chars": context.total_chars,
+                    "truncated_items": context.truncated_items,
+                    "filtered_secret_sources_count": len(context.filtered_secret_sources),
+                },
+            )
+            messages = self.build_messages(context)
+
+            # 4. Run shared executor (model routing + permission-enforced tool loop)
+            outcome = await self.executor.run(
+                self.definition,
+                invocation,
+                context,
+                messages,
+                tracker,
+                task_constraints=task_constraints,
+                cancellation_event=cancellation_event,
+                approved_tools=approved_tools,
+            )
+
+            # 5. Validate structured output + up to one bounded schema repair
+            self.emitter.emit(
+                invocation,
+                EVENT_OUTPUT_VALIDATION_STARTED,
+                message="Validating agent structured output",
+            )
+            val_res = self.validate_output(outcome.raw_output, repaired=False)
+
+            if not val_res.valid and tracker.budget.max_schema_repair_attempts > 0:
+                self.emitter.emit(
+                    invocation,
+                    EVENT_OUTPUT_VALIDATION_FAILED,
+                    message="Initial output failed validation; attempting bounded repair",
+                    data={"errors": val_res.errors},
+                )
+                tracker.consume_repair()
+                repair_messages = [
+                    *outcome.messages,
+                    ConversationMessage(
+                        role=MessageRole.ASSISTANT,
+                        content=outcome.raw_output or "",
+                    ),
+                ]
+                outcome = await self.executor.run_repair(
+                    self.definition,
+                    invocation,
+                    context,
+                    repair_messages,
+                    val_res.repair_feedback or "Return valid JSON matching the schema.",
+                    tracker,
+                    cancellation_event=cancellation_event,
+                )
+                val_res = self.validate_output(outcome.raw_output, repaired=True)
+                if val_res.valid:
+                    self.emitter.emit(
+                        invocation,
+                        EVENT_OUTPUT_REPAIRED,
+                        message="Structured output repaired and validated",
+                    )
+
+            if not val_res.valid:
+                self.emitter.emit(
+                    invocation,
+                    EVENT_OUTPUT_VALIDATION_FAILED,
+                    message="Structured output validation failed",
+                    data={"errors": val_res.errors},
+                )
+                details = [
+                    AgentErrorDetail(
+                        code="output_validation_error",
+                        message=msg,
+                        source="validator",
+                    )
+                    for msg in val_res.errors
+                ]
+                self.emitter.emit(
+                    invocation,
+                    EVENT_EXECUTION_FAILED,
+                    message="Agent execution failed output validation",
+                    data={"status": AgentStatus.VALIDATION_FAILED.value},
+                )
+                return _finish(
+                    AgentStatus.VALIDATION_FAILED,
+                    raw_output=outcome.raw_output,
+                    validation_status=ValidationStatus.INVALID,
+                    errors=details,
+                )
+
+            self.emitter.emit(
+                invocation,
+                EVENT_EXECUTION_COMPLETED,
+                message=f"Agent '{self.definition.agent_id}' completed successfully",
+                data={
+                    "iterations_used": tracker.iterations_used,
+                    "tool_calls_used": tracker.tool_calls_used,
+                    "validation_status": val_res.status.value,
+                },
+                provider=outcome.actual_provider,
+                model=outcome.actual_model,
+            )
+            return _finish(
+                AgentStatus.SUCCEEDED,
+                raw_output=outcome.raw_output,
+                validated_output=val_res.parsed_data,
+                validation_status=val_res.status,
+            )
+
+        except Exception as exc:
+            status, detail = self.handle_error(exc)
+            terminal_evt = (
+                EVENT_EXECUTION_CANCELLED
+                if status == AgentStatus.CANCELLED
+                else EVENT_EXECUTION_FAILED
+            )
+            self.emitter.emit(
+                invocation,
+                terminal_evt,
+                message=detail.message,
+                data={"status": status.value, "code": detail.code},
+            )
+            return _finish(
+                status,
+                raw_output=outcome.raw_output if outcome else None,
+                errors=[detail],
+            )
+
+
+__all__ = ["BaseAgent"]
