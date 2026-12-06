@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -41,10 +41,13 @@ class RecoveryManager:
         store: FactoryStore,
         approval_manager: ApprovalManager,
         event_bus: WorkflowEventBus,
+        *,
+        concurrency_recovery: Any | None = None,
     ) -> None:
         self._store = store
         self._approvals = approval_manager
         self._events = event_bus
+        self._concurrency_recovery = concurrency_recovery
 
     def recover_all(self) -> list[WorkflowRecoveryReport]:
         """Scan all non-terminal workflow runs and classify/reconcile their state."""
@@ -55,6 +58,13 @@ class RecoveryManager:
 
     def inspect_and_recover(self, workflow_id: str) -> WorkflowRecoveryReport:
         """Inspect a single persisted workflow run and enforce safe recovery semantics."""
+        if self._concurrency_recovery is not None and (
+            self._store.list_execution_leases(workflow_id=workflow_id)
+            or self._store.list_parallel_batches(workflow_id)
+            or self._store.list_worktree_records(workflow_id=workflow_id)
+        ):
+            self._concurrency_recovery.recover_workflow_concurrency(workflow_id)
+
         run = self._store.get_workflow_run(workflow_id)
         if run is None:
             raise ValueError(f"Workflow '{workflow_id}' not found for recovery.")

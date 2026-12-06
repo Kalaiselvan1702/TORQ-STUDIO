@@ -216,6 +216,19 @@ class FullSDLCFactoryService:
         """Return canonical stage/task/approval status aggregation for ``workflow_id``."""
         return self.composition.aggregate_parent_status(workflow_id)
 
+    def get_concurrency_snapshot(self, workflow_id: str | None = None) -> dict[str, Any]:
+        """Return real non-speculative parallel execution, lease, claim, and metric state."""
+        ctrl = getattr(self.orchestrator.workflow_engine, "_concurrency_controller", None)
+        if ctrl is not None:
+            return dict(ctrl.build_live_snapshot(workflow_id=workflow_id).model_dump(mode="json"))
+        if workflow_id is not None:
+            return dict(
+                self.composition.aggregate_parent_status(workflow_id).get(
+                    "parallel_execution", {}
+                )
+            )
+        return {"active_task_count": 0, "executing_work_item_ids": []}
+
     def list_pending_approvals(self, workflow_id: str | None = None) -> list[ApprovalRequest]:
         """Return currently pending human approvals."""
         return self.orchestrator.get_pending_approvals(workflow_id=workflow_id)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -25,15 +26,17 @@ if TYPE_CHECKING:
     import asyncio
     from collections.abc import Sequence
 
+    from torq_studio.concurrency.contracts import ConcurrencyPolicy
+    from torq_studio.concurrency.resource_manager import ResourceManager
     from torq_studio.config import StudioSettings
     from torq_studio.persistence.factory_store import FactoryStore
 
 
 class AgentScheduler:
-    """Dispatches eligible ``WorkItem`` tasks sequentially via ``AgentRegistry``.
+    """Dispatches eligible ``WorkItem`` tasks via ``AgentRegistry``.
 
-    Enforces ``max_concurrent_developers == 1`` in Phase 3; extensible for
-    Phase 8 parallel scheduling.
+    Defaults to ``max_concurrency == 1`` unless an explicit Phase 8
+    ``ConcurrencyPolicy`` is configured.
     """
 
     def __init__(
@@ -42,16 +45,69 @@ class AgentScheduler:
         store: FactoryStore,
         event_bus: WorkflowEventBus,
         settings: StudioSettings,
+        *,
+        concurrency_policy: ConcurrencyPolicy | None = None,
+        resource_manager: ResourceManager | None = None,
     ) -> None:
         self._registry = registry
         self._store = store
         self._events = event_bus
         self._settings = settings
+        self._concurrency_policy = concurrency_policy
+        self._resource_manager = resource_manager
 
     @property
     def max_concurrency(self) -> int:
-        """Maximum concurrent agent dispatches permitted in Phase 3 (strictly 1)."""
-        return min(1, self._settings.max_concurrent_developers)
+        """Maximum concurrent agent dispatches permitted by active policy."""
+        if self._concurrency_policy is None or not self._concurrency_policy.enabled:
+            return min(1, self._settings.max_concurrent_developers)
+        return min(
+            self._concurrency_policy.max_concurrent_agents,
+            self._settings.max_concurrent_agents,
+        )
+
+    async def execute_read_only_batch(
+        self,
+        items: Sequence[WorkItem],
+        *,
+        project_id: str,
+        workspace_root: str,
+        stage_items: Sequence[WorkItem],
+        context_items_by_id: dict[str, Sequence[AgentContextItem]] | None = None,
+        cancellation_event: asyncio.Event | None = None,
+    ) -> list[AgentExecutionResult]:
+        """Dispatch independent non-mutating specialist work items up to policy cap."""
+        from torq_studio.concurrency.execution_pool import BoundedExecutionPool
+
+        for item in items:
+            if item.assigned_agent_id == "developer_agent":
+                raise WorkflowError(
+                    "execute_read_only_batch forbids mutable developer_agent tasks without "
+                    "isolated worktree & ownership coordinator.",
+                    workflow_id=item.workflow_id,
+                    stage=item.stage_id,
+                )
+
+        pool = BoundedExecutionPool(max_workers=max(1, self.max_concurrency))
+        ctx_map = context_items_by_id or {}
+
+        async def _run_single(wi: WorkItem) -> AgentExecutionResult:
+            return await self.execute_work_item(
+                wi,
+                project_id=project_id,
+                workspace_root=workspace_root,
+                stage_items=stage_items,
+                context_items=ctx_map.get(wi.work_item_id, ()),
+                cancellation_event=cancellation_event,
+            )
+
+        raw = await pool.run_batch([functools.partial(_run_single, wi) for wi in items])
+        out: list[AgentExecutionResult] = []
+        for res in raw:
+            if isinstance(res, BaseException):
+                raise res
+            out.append(res)
+        return out
 
     def verify_agent_eligible(self, agent_id: str, *, workflow_id: str, stage_id: str) -> None:
         """Verify assigned agent exists and is enabled without silent substitution."""

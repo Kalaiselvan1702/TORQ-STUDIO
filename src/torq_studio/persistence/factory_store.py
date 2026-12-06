@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
 logger = get_studio_logger("persistence.factory_store")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -236,8 +236,184 @@ _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_events_workflow ON workflow_events(workflow_id, timestamp)",
 )
 
+_MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS worker_instances (
+        worker_id TEXT PRIMARY KEY,
+        process_pid INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        stopped_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS execution_leases (
+        lease_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        lease_generation INTEGER NOT NULL DEFAULT 1,
+        acquired_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        last_heartbeat_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        idempotency_key TEXT,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
+        FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_active_lease_work_item
+        ON execution_leases(work_item_id)
+        WHERE status = 'active'
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_leases_workflow ON execution_leases(workflow_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_leases_project ON execution_leases(project_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS worker_heartbeats (
+        heartbeat_id TEXT PRIMARY KEY,
+        lease_id TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        lease_generation INTEGER NOT NULL,
+        recorded_at TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        FOREIGN KEY (lease_id) REFERENCES execution_leases(lease_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workspace_claims (
+        claim_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        relative_paths_json TEXT NOT NULL,
+        claim_mode TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        fencing_token INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_claims_project ON workspace_claims(project_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS parallel_batches (
+        batch_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        wave_index INTEGER NOT NULL,
+        work_item_ids_json TEXT NOT NULL,
+        dispatch_order_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        peak_concurrency INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT,
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        metadata_json TEXT NOT NULL,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_batches_workflow ON parallel_batches(workflow_id, wave_index)",
+    """
+    CREATE TABLE IF NOT EXISTS worktree_records (
+        worktree_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        work_item_id TEXT,
+        execution_id TEXT,
+        batch_id TEXT,
+        branch_name TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        repo_mirror_path TEXT NOT NULL,
+        baseline_commit TEXT NOT NULL,
+        head_commit TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        cleaned_at TEXT,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_worktrees_workflow ON worktree_records(workflow_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS integration_records (
+        integration_id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        merged_commit TEXT,
+        merge_order INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        changed_files_json TEXT NOT NULL,
+        validation_passed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        completed_at TEXT,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_integrations_batch "
+        "ON integration_records(batch_id, merge_order)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS conflict_reports (
+        conflict_id TEXT PRIMARY KEY,
+        batch_id TEXT,
+        workflow_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        conflict_type TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        affected_paths_json TEXT NOT NULL,
+        involved_work_item_ids_json TEXT NOT NULL,
+        involved_execution_ids_json TEXT NOT NULL,
+        details TEXT NOT NULL,
+        requires_human_intervention INTEGER NOT NULL DEFAULT 1,
+        resolution_status TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS resource_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        work_item_id TEXT,
+        execution_id TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_key TEXT NOT NULL,
+        units INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        released_at TEXT,
+        FOREIGN KEY (workflow_id) REFERENCES workflow_runs(workflow_id) ON DELETE CASCADE
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_reservations_status "
+        "ON resource_reservations(status, resource_type)"
+    ),
+)
+
 MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
     (1, "Initial TORQ STUDIO factory workflow & artifact schema", _MIGRATION_V1_STATEMENTS),
+    (2, "Phase 8 concurrency leases, ownership, worktrees & merge", _MIGRATION_V2_STATEMENTS),
 )
 
 
@@ -1144,6 +1320,841 @@ class FactoryStore:
                 )
             )
         return events
+
+    # ── Phase 8 Concurrency, Leases, Ownership, Worktrees & Merge ─────
+
+    def append_stage_output_artifact(
+        self, workflow_id: str, stage_id: str, artifact_id: str
+    ) -> list[str]:
+        """Atomically append an output artifact ID to a stage without lost updates."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT output_artifact_ids_json FROM workflow_stages
+                WHERE workflow_id = ? AND stage_id = ?
+                """,
+                (workflow_id, stage_id),
+            ).fetchone()
+            if row is None:
+                raise WorkflowError(
+                    f"WorkflowStage '{stage_id}' for '{workflow_id}' not found.",
+                    workflow_id=workflow_id,
+                    stage=stage_id,
+                )
+            current = _json_loads_safe(row["output_artifact_ids_json"], [])
+            if not isinstance(current, list):
+                current = []
+            if artifact_id not in current:
+                current.append(artifact_id)
+                conn.execute(
+                    """
+                    UPDATE workflow_stages SET output_artifact_ids_json = ?
+                    WHERE workflow_id = ? AND stage_id = ?
+                    """,
+                    (_json_dumps_safe(current), workflow_id, stage_id),
+                )
+            return [str(x) for x in current]
+
+    def register_worker_instance(
+        self,
+        *,
+        worker_id: str,
+        process_pid: int,
+        host: str = "localhost",
+        now: datetime | None = None,
+    ) -> None:
+        """Persist or refresh an active worker pool identity."""
+        ts = (now or utc_now()).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_instances (
+                    worker_id, process_pid, host, status, started_at, last_seen_at, stopped_at
+                )
+                VALUES (?, ?, ?, 'active', ?, ?, NULL)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    status = 'active',
+                    last_seen_at = excluded.last_seen_at,
+                    stopped_at = NULL
+                """,
+                (worker_id, process_pid, host, ts, ts),
+            )
+
+    def mark_worker_stopped(self, worker_id: str, *, now: datetime | None = None) -> None:
+        """Mark a worker instance cleanly stopped."""
+        ts = (now or utc_now()).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE worker_instances
+                SET status = 'stopped', stopped_at = ?, last_seen_at = ?
+                WHERE worker_id = ?
+                """,
+                (ts, ts, worker_id),
+            )
+
+    def list_worker_instances(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        """List persisted worker instances."""
+        with self.read_connection() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    "SELECT * FROM worker_instances WHERE status = ? ORDER BY started_at ASC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM worker_instances ORDER BY started_at ASC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def acquire_execution_lease_tx(
+        self,
+        *,
+        lease_id: str,
+        workflow_id: str,
+        project_id: str,
+        work_item_id: str,
+        execution_id: str,
+        worker_id: str,
+        agent_id: str,
+        acquired_at: datetime,
+        expires_at: datetime,
+        max_global: int,
+        max_per_workflow: int,
+        max_per_project: int,
+        idempotency_key: str | None = None,
+    ) -> int:
+        """Atomically verify capacity + uniqueness, claim work item, and persist active lease.
+
+        Returns the assigned monotonic ``lease_generation`` (>= 1).
+        """
+        with self.transaction() as conn:
+            wi_row = conn.execute(
+                (
+                    "SELECT status, stage_id, dependencies_json FROM work_items "
+                    "WHERE work_item_id = ?"
+                ),
+                (work_item_id,),
+            ).fetchone()
+            if wi_row is None:
+                raise WorkflowError(
+                    f"WorkItem '{work_item_id}' not found.", workflow_id=workflow_id
+                )
+            if wi_row["status"] not in {WorkItemStatus.PENDING.value, WorkItemStatus.READY.value}:
+                raise ConcurrencyConflictError(
+                    f"WorkItem '{work_item_id}' status '{wi_row['status']}' is not claimable.",
+                    workflow_id=workflow_id,
+                    safe_detail="work_item_not_claimable",
+                )
+
+            deps = _json_loads_safe(wi_row["dependencies_json"], [])
+            if isinstance(deps, list) and deps:
+                for dep_id in deps:
+                    dep_row = conn.execute(
+                        "SELECT status FROM work_items WHERE work_item_id = ?",
+                        (str(dep_id),),
+                    ).fetchone()
+                    if dep_row is None or str(dep_row["status"]) != WorkItemStatus.SUCCEEDED.value:
+                        raise ConcurrencyConflictError(
+                            f"WorkItem '{work_item_id}' dependency '{dep_id}' not succeeded.",
+                            workflow_id=workflow_id,
+                            safe_detail="dependency_unsatisfied",
+                        )
+
+            existing_active = conn.execute(
+                (
+                    "SELECT lease_id FROM execution_leases "
+                    "WHERE work_item_id = ? AND status = 'active'"
+                ),
+                (work_item_id,),
+            ).fetchone()
+            if existing_active is not None:
+                raise ConcurrencyConflictError(
+                    f"WorkItem '{work_item_id}' already holds active lease "
+                    f"'{existing_active['lease_id']}'.",
+                    workflow_id=workflow_id,
+                    safe_detail="duplicate_active_lease",
+                )
+
+            global_active = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM execution_leases WHERE status = 'active'"
+                ).fetchone()["c"]
+            )
+            if global_active >= max_global:
+                raise ConcurrencyConflictError(
+                    f"Global active lease cap ({max_global}) reached.",
+                    workflow_id=workflow_id,
+                    safe_detail="global_lease_cap_reached",
+                )
+
+            wf_active = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM execution_leases "
+                    "WHERE workflow_id = ? AND status = 'active'",
+                    (workflow_id,),
+                ).fetchone()["c"]
+            )
+            if wf_active >= max_per_workflow:
+                raise ConcurrencyConflictError(
+                    f"Workflow active lease cap ({max_per_workflow}) reached.",
+                    workflow_id=workflow_id,
+                    safe_detail="workflow_lease_cap_reached",
+                )
+
+            proj_active = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM execution_leases "
+                    "WHERE project_id = ? AND status = 'active'",
+                    (project_id,),
+                ).fetchone()["c"]
+            )
+            if proj_active >= max_per_project:
+                raise ConcurrencyConflictError(
+                    f"Project active lease cap ({max_per_project}) reached.",
+                    workflow_id=workflow_id,
+                    safe_detail="project_lease_cap_reached",
+                )
+
+            max_gen_row = conn.execute(
+                (
+                    "SELECT COALESCE(MAX(lease_generation), 0) AS g "
+                    "FROM execution_leases WHERE work_item_id = ?"
+                ),
+                (work_item_id,),
+            ).fetchone()
+            next_gen = int(max_gen_row["g"]) + 1
+
+            conn.execute(
+                """
+                UPDATE work_items
+                SET status = ?, execution_id = ?
+                WHERE work_item_id = ?
+                """,
+                (WorkItemStatus.RUNNING.value, execution_id, work_item_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO execution_leases (
+                    lease_id, workflow_id, project_id, work_item_id, execution_id,
+                    worker_id, lease_generation, acquired_at, expires_at,
+                    last_heartbeat_at, status, idempotency_key
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    lease_id,
+                    workflow_id,
+                    project_id,
+                    work_item_id,
+                    execution_id,
+                    worker_id,
+                    next_gen,
+                    acquired_at.isoformat(),
+                    expires_at.isoformat(),
+                    acquired_at.isoformat(),
+                    idempotency_key,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO agent_executions (
+                    execution_id, workflow_id, stage_id, work_item_id, agent_id,
+                    status, started_at, validation_status, errors_json
+                )
+                VALUES (?, ?, ?, ?, ?, 'running', ?, 'not_run', '[]')
+                """,
+                (
+                    execution_id,
+                    workflow_id,
+                    wi_row["stage_id"],
+                    work_item_id,
+                    agent_id,
+                    acquired_at.isoformat(),
+                ),
+            )
+            return next_gen
+
+    def renew_execution_lease_tx(
+        self,
+        *,
+        lease_id: str,
+        expected_generation: int,
+        worker_id: str,
+        execution_id: str,
+        heartbeat_id: str,
+        now: datetime,
+        new_expires_at: datetime,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically renew an active lease only if generation and worker still match."""
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE execution_leases
+                SET last_heartbeat_at = ?, expires_at = ?
+                WHERE lease_id = ? AND lease_generation = ? AND worker_id = ? AND status = 'active'
+                """,
+                (
+                    now.isoformat(),
+                    new_expires_at.isoformat(),
+                    lease_id,
+                    expected_generation,
+                    worker_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return False
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (
+                    heartbeat_id, lease_id, worker_id, execution_id,
+                    lease_generation, recorded_at, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    heartbeat_id,
+                    lease_id,
+                    worker_id,
+                    execution_id,
+                    expected_generation,
+                    now.isoformat(),
+                    _json_dumps_safe(metadata or {}),
+                ),
+            )
+            return True
+
+    def release_execution_lease_tx(
+        self,
+        *,
+        lease_id: str,
+        expected_generation: int,
+        final_status: str = "released",
+    ) -> bool:
+        """Atomically transition an active lease to a terminal/released status."""
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE execution_leases
+                SET status = ?
+                WHERE lease_id = ? AND lease_generation = ? AND status = 'active'
+                """,
+                (final_status, lease_id, expected_generation),
+            )
+            return cur.rowcount > 0
+
+    def verify_lease_fencing(
+        self,
+        *,
+        lease_id: str,
+        expected_generation: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True iff the lease is still active, matches generation, and not expired."""
+        check_ts = (now or utc_now()).isoformat()
+        with self.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT status, lease_generation, expires_at FROM execution_leases
+                WHERE lease_id = ?
+                """,
+                (lease_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        if row["status"] != "active":
+            return False
+        if int(row["lease_generation"]) != expected_generation:
+            return False
+        return str(row["expires_at"]) > check_ts
+
+    def expire_stale_leases(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Mark active leases past ``expires_at`` as expired and return expired rows."""
+        cutoff = (now or utc_now()).isoformat()
+        with self.transaction() as conn:
+            stale = conn.execute(
+                """
+                SELECT * FROM execution_leases
+                WHERE status = 'active' AND expires_at <= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            if stale:
+                conn.execute(
+                    """
+                    UPDATE execution_leases
+                    SET status = 'expired'
+                    WHERE status = 'active' AND expires_at <= ?
+                    """,
+                    (cutoff,),
+                )
+        return [dict(r) for r in stale]
+
+    def list_execution_leases(
+        self,
+        *,
+        workflow_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query persisted execution leases optionally filtered by workflow and status."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM execution_leases
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR status = ?)
+                ORDER BY acquired_at ASC
+                """,
+                (workflow_id, workflow_id, status, status),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_workspace_claim(
+        self,
+        *,
+        claim_id: str,
+        project_id: str,
+        workflow_id: str,
+        work_item_id: str,
+        execution_id: str,
+        worker_id: str,
+        relative_paths: Sequence[str],
+        claim_mode: str,
+        acquired_at: datetime,
+        expires_at: datetime,
+        fencing_token: int,
+        status: str = "active",
+    ) -> None:
+        """Persist a normalized workspace file ownership claim row."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO workspace_claims (
+                    claim_id, project_id, workflow_id, work_item_id, execution_id,
+                    worker_id, relative_paths_json, claim_mode, acquired_at,
+                    expires_at, fencing_token, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(claim_id) DO UPDATE SET
+                    relative_paths_json = excluded.relative_paths_json,
+                    expires_at = excluded.expires_at,
+                    status = excluded.status
+                """,
+                (
+                    claim_id,
+                    project_id,
+                    workflow_id,
+                    work_item_id,
+                    execution_id,
+                    worker_id,
+                    _json_dumps_safe(list(relative_paths)),
+                    claim_mode,
+                    acquired_at.isoformat(),
+                    expires_at.isoformat(),
+                    fencing_token,
+                    status,
+                ),
+            )
+
+    def update_workspace_claim_status(
+        self,
+        claim_id: str,
+        status: str,
+        *,
+        expires_at: datetime | None = None,
+    ) -> bool:
+        """Update claim status and optional expiry."""
+        with self.transaction() as conn:
+            if expires_at is not None:
+                cur = conn.execute(
+                    "UPDATE workspace_claims SET status = ?, expires_at = ? WHERE claim_id = ?",
+                    (status, expires_at.isoformat(), claim_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE workspace_claims SET status = ? WHERE claim_id = ?",
+                    (status, claim_id),
+                )
+            return cur.rowcount > 0
+
+    def list_workspace_claims(
+        self,
+        *,
+        project_id: str | None = None,
+        workflow_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query persisted file ownership claims."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workspace_claims
+                WHERE (? IS NULL OR project_id = ?)
+                  AND (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR status = ?)
+                ORDER BY acquired_at ASC
+                """,
+                (project_id, project_id, workflow_id, workflow_id, status, status),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "relative_paths": _json_loads_safe(r["relative_paths_json"], []),
+            }
+            for r in rows
+        ]
+
+    def save_parallel_batch(
+        self,
+        *,
+        batch_id: str,
+        workflow_id: str,
+        project_id: str,
+        stage_id: str,
+        wave_index: int,
+        work_item_ids: Sequence[str],
+        dispatch_order: Sequence[str],
+        status: str,
+        peak_concurrency: int,
+        fallback_reason: str | None,
+        started_at: datetime,
+        completed_at: datetime | None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Insert or update a ``parallel_batches`` record."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO parallel_batches (
+                    batch_id, workflow_id, project_id, stage_id, wave_index,
+                    work_item_ids_json, dispatch_order_json, status, peak_concurrency,
+                    fallback_reason, started_at, completed_at, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    status = excluded.status,
+                    peak_concurrency = excluded.peak_concurrency,
+                    fallback_reason = excluded.fallback_reason,
+                    completed_at = excluded.completed_at,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    batch_id,
+                    workflow_id,
+                    project_id,
+                    stage_id,
+                    wave_index,
+                    _json_dumps_safe(list(work_item_ids)),
+                    _json_dumps_safe(list(dispatch_order)),
+                    status,
+                    peak_concurrency,
+                    fallback_reason,
+                    started_at.isoformat(),
+                    completed_at.isoformat() if completed_at else None,
+                    _json_dumps_safe(metadata or {}),
+                ),
+            )
+
+    def list_parallel_batches(self, workflow_id: str) -> list[dict[str, Any]]:
+        """List wave batches for ``workflow_id`` in wave order."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM parallel_batches WHERE workflow_id = ? ORDER BY wave_index ASC",
+                (workflow_id,),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "work_item_ids": _json_loads_safe(r["work_item_ids_json"], []),
+                "dispatch_order": _json_loads_safe(r["dispatch_order_json"], []),
+                "metadata": _json_loads_safe(r["metadata_json"], {}),
+            }
+            for r in rows
+        ]
+
+    def save_worktree_record(
+        self,
+        *,
+        worktree_id: str,
+        project_id: str,
+        workflow_id: str,
+        work_item_id: str | None,
+        execution_id: str | None,
+        batch_id: str | None,
+        branch_name: str,
+        worktree_path: str,
+        repo_mirror_path: str,
+        baseline_commit: str,
+        head_commit: str | None,
+        status: str,
+        created_at: datetime,
+        cleaned_at: datetime | None = None,
+    ) -> None:
+        """Persist or update a managed task/integration worktree record."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO worktree_records (
+                    worktree_id, project_id, workflow_id, work_item_id, execution_id,
+                    batch_id, branch_name, worktree_path, repo_mirror_path,
+                    baseline_commit, head_commit, status, created_at, cleaned_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worktree_id) DO UPDATE SET
+                    head_commit = excluded.head_commit,
+                    status = excluded.status,
+                    cleaned_at = excluded.cleaned_at
+                """,
+                (
+                    worktree_id,
+                    project_id,
+                    workflow_id,
+                    work_item_id,
+                    execution_id,
+                    batch_id,
+                    branch_name,
+                    worktree_path,
+                    repo_mirror_path,
+                    baseline_commit,
+                    head_commit,
+                    status,
+                    created_at.isoformat(),
+                    cleaned_at.isoformat() if cleaned_at else None,
+                ),
+            )
+
+    def list_worktree_records(
+        self,
+        *,
+        workflow_id: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query persisted worktree records."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM worktree_records
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR status = ?)
+                ORDER BY created_at ASC
+                """,
+                (workflow_id, workflow_id, status, status),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_integration_record(
+        self,
+        *,
+        integration_id: str,
+        batch_id: str,
+        workflow_id: str,
+        project_id: str,
+        stage_id: str,
+        work_item_id: str,
+        execution_id: str,
+        branch_name: str,
+        base_commit: str,
+        merged_commit: str | None,
+        merge_order: int,
+        status: str,
+        changed_files: Sequence[str],
+        validation_passed: bool,
+        created_at: datetime,
+        completed_at: datetime | None = None,
+    ) -> None:
+        """Persist or update a task integration / merge record."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO integration_records (
+                    integration_id, batch_id, workflow_id, project_id, stage_id,
+                    work_item_id, execution_id, branch_name, base_commit,
+                    merged_commit, merge_order, status, changed_files_json,
+                    validation_passed, created_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(integration_id) DO UPDATE SET
+                    merged_commit = excluded.merged_commit,
+                    status = excluded.status,
+                    validation_passed = excluded.validation_passed,
+                    completed_at = excluded.completed_at
+                """,
+                (
+                    integration_id,
+                    batch_id,
+                    workflow_id,
+                    project_id,
+                    stage_id,
+                    work_item_id,
+                    execution_id,
+                    branch_name,
+                    base_commit,
+                    merged_commit,
+                    merge_order,
+                    status,
+                    _json_dumps_safe(list(changed_files)),
+                    1 if validation_passed else 0,
+                    created_at.isoformat(),
+                    completed_at.isoformat() if completed_at else None,
+                ),
+            )
+
+    def list_integration_records(self, workflow_id: str) -> list[dict[str, Any]]:
+        """List ordered integration records for ``workflow_id``."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM integration_records WHERE workflow_id = ? ORDER BY merge_order ASC",
+                (workflow_id,),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "changed_files": _json_loads_safe(r["changed_files_json"], []),
+                "validation_passed": bool(r["validation_passed"]),
+            }
+            for r in rows
+        ]
+
+    def save_conflict_report(
+        self,
+        *,
+        conflict_id: str,
+        batch_id: str | None,
+        workflow_id: str,
+        project_id: str,
+        stage_id: str,
+        conflict_type: str,
+        severity: str,
+        affected_paths: Sequence[str],
+        involved_work_item_ids: Sequence[str],
+        involved_execution_ids: Sequence[str],
+        details: str,
+        requires_human_intervention: bool,
+        resolution_status: str,
+        payload: dict[str, Any],
+        created_at: datetime,
+    ) -> None:
+        """Persist a structured ConflictReport row."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO conflict_reports (
+                    conflict_id, batch_id, workflow_id, project_id, stage_id,
+                    conflict_type, severity, affected_paths_json,
+                    involved_work_item_ids_json, involved_execution_ids_json,
+                    details, requires_human_intervention, resolution_status,
+                    payload_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conflict_id,
+                    batch_id,
+                    workflow_id,
+                    project_id,
+                    stage_id,
+                    conflict_type,
+                    severity,
+                    _json_dumps_safe(list(affected_paths)),
+                    _json_dumps_safe(list(involved_work_item_ids)),
+                    _json_dumps_safe(list(involved_execution_ids)),
+                    str(scrub_secrets(details)),
+                    1 if requires_human_intervention else 0,
+                    resolution_status,
+                    _json_dumps_safe(payload),
+                    created_at.isoformat(),
+                ),
+            )
+
+    def list_conflict_reports(self, workflow_id: str) -> list[dict[str, Any]]:
+        """List conflict reports for ``workflow_id``."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM conflict_reports WHERE workflow_id = ? ORDER BY created_at ASC",
+                (workflow_id,),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "affected_paths": _json_loads_safe(r["affected_paths_json"], []),
+                "involved_work_item_ids": _json_loads_safe(
+                    r["involved_work_item_ids_json"], []
+                ),
+                "involved_execution_ids": _json_loads_safe(
+                    r["involved_execution_ids_json"], []
+                ),
+                "requires_human_intervention": bool(r["requires_human_intervention"]),
+                "payload": _json_loads_safe(r["payload_json"], {}),
+            }
+            for r in rows
+        ]
+
+    def save_resource_reservation(
+        self,
+        *,
+        reservation_id: str,
+        workflow_id: str,
+        project_id: str,
+        work_item_id: str | None,
+        execution_id: str,
+        resource_type: str,
+        resource_key: str,
+        units: int,
+        acquired_at: datetime,
+    ) -> None:
+        """Persist an active resource capacity reservation."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO resource_reservations (
+                    reservation_id, workflow_id, project_id, work_item_id,
+                    execution_id, resource_type, resource_key, units,
+                    status, acquired_at, released_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL)
+                """,
+                (
+                    reservation_id,
+                    workflow_id,
+                    project_id,
+                    work_item_id,
+                    execution_id,
+                    resource_type,
+                    resource_key,
+                    units,
+                    acquired_at.isoformat(),
+                ),
+            )
+
+    def release_resource_reservation(
+        self, reservation_id: str, *, released_at: datetime | None = None
+    ) -> None:
+        """Mark an active resource reservation released."""
+        ts = (released_at or utc_now()).isoformat()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE resource_reservations
+                SET status = 'released', released_at = ?
+                WHERE reservation_id = ?
+                """,
+                (ts, reservation_id),
+            )
+
+    def list_resource_reservations(self, *, status: str | None = "active") -> list[dict[str, Any]]:
+        """List resource reservation records."""
+        with self.read_connection() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    "SELECT * FROM resource_reservations WHERE status = ? ORDER BY acquired_at ASC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM resource_reservations ORDER BY acquired_at ASC"
+                ).fetchall()
+        return [dict(r) for r in rows]
 
 
 __all__ = [

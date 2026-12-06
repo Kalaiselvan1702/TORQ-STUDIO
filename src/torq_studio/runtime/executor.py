@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from torq_code.errors import ToolError, ToolPermissionError
 from torq_code.gateway import (
@@ -60,11 +60,17 @@ class AgentExecutor:
         gateway: ModelGateway,
         tool_registry: ToolRegistry | None = None,
         emitter: StudioEventEmitter | None = None,
+        resource_manager: Any | None = None,
     ) -> None:
         self._settings = settings
         self._gateway = gateway
         self._tool_registry = tool_registry
         self._emitter = emitter or StudioEventEmitter()
+        self._resource_manager = resource_manager
+
+    def set_resource_manager(self, resource_manager: Any | None) -> None:
+        """Bind or clear bounded provider/model semaphore manager."""
+        self._resource_manager = resource_manager
 
     def resolve_routing(
         self,
@@ -160,6 +166,11 @@ class AgentExecutor:
     ) -> InferenceResponse:
         timeout = budget_tracker.next_request_timeout()
         try:
+            if self._resource_manager is not None:
+                async with self._resource_manager.reserve_model_slot(request.provider):
+                    return await asyncio.wait_for(
+                        self._gateway.complete(request), timeout=timeout
+                    )
             return await asyncio.wait_for(self._gateway.complete(request), timeout=timeout)
         except TimeoutError as exc:
             raise ExecutionTimeoutError(

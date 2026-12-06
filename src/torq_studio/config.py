@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from torq_code.config import ProviderName, Settings, ThinkingLevel
 from torq_code.errors import PathTraversalError
@@ -39,10 +39,33 @@ class StudioSettings(Settings):
     max_workflow_retries: int = Field(default=3, ge=0, le=20)
     agent_execution_timeout_seconds: int = Field(default=300, ge=10, le=3600)
     studio_max_agent_iterations: int = Field(default=15, ge=1, le=100)
-    # Concurrency remains strictly sequential (1) until Phase 8.
-    max_concurrent_developers: int = Field(default=1, ge=1, le=1)
+    # Phase 8 Controlled Multi-Agent Parallelism bounds (hard dev ceiling = 4)
+    concurrency_enabled: bool = Field(default=True)
+    max_concurrent_developers: int = Field(default=2, ge=1, le=4)
+    max_concurrent_agents: int = Field(default=2, ge=1, le=8)
+    max_concurrent_per_workflow: int = Field(default=2, ge=1, le=4)
+    max_concurrent_per_project: int = Field(default=2, ge=1, le=4)
+    max_concurrent_model_requests: int = Field(default=2, ge=1, le=8)
+    max_concurrent_sandboxes: int = Field(default=2, ge=1, le=4)
     enable_workflow_recovery: bool = Field(default=True)
     studio_log_level: str = Field(default="INFO")
+
+    @model_validator(mode="after")
+    def validate_concurrency_relationships(self) -> StudioSettings:
+        """Enforce global concurrency caps override narrower limits."""
+        if self.max_concurrent_per_workflow > self.max_concurrent_agents:
+            raise ValueError(
+                "max_concurrent_per_workflow cannot exceed max_concurrent_agents."
+            )
+        if self.max_concurrent_per_project > self.max_concurrent_agents:
+            raise ValueError(
+                "max_concurrent_per_project cannot exceed max_concurrent_agents."
+            )
+        if self.max_concurrent_developers > self.max_concurrent_agents:
+            raise ValueError(
+                "max_concurrent_developers cannot exceed max_concurrent_agents."
+            )
+        return self
 
     @field_validator("artifact_storage_relpath")
     @classmethod
@@ -115,6 +138,15 @@ class StudioSettings(Settings):
             log_dir.mkdir(parents=True, exist_ok=True)
         return log_dir
 
+    def resolve_studio_worktrees_dir(self, *, create: bool = False) -> Path:
+        """Resolve isolated Git mirror/worktree root (``~/.torq/worktrees``)."""
+        data_root = self.resolve_studio_data_dir(create=create)
+        wt_dir = (data_root / "worktrees").resolve()
+        wt_dir.relative_to(data_root)
+        if create:
+            wt_dir.mkdir(parents=True, exist_ok=True)
+        return wt_dir
+
     def resolve_projects_file(self, *, create_parent: bool = False) -> Path:
         """Resolve workspace project registry file path."""
         data_root = self.resolve_studio_data_dir(create=create_parent)
@@ -180,7 +212,13 @@ class StudioSettings(Settings):
                 "max_workflow_retries": self.max_workflow_retries,
                 "agent_execution_timeout_seconds": self.agent_execution_timeout_seconds,
                 "studio_max_agent_iterations": self.studio_max_agent_iterations,
+                "concurrency_enabled": self.concurrency_enabled,
                 "max_concurrent_developers": self.max_concurrent_developers,
+                "max_concurrent_agents": self.max_concurrent_agents,
+                "max_concurrent_per_workflow": self.max_concurrent_per_workflow,
+                "max_concurrent_per_project": self.max_concurrent_per_project,
+                "max_concurrent_model_requests": self.max_concurrent_model_requests,
+                "max_concurrent_sandboxes": self.max_concurrent_sandboxes,
                 "enable_workflow_recovery": self.enable_workflow_recovery,
                 "studio_log_level": self.studio_log_level,
             }

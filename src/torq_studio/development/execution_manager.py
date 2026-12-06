@@ -53,6 +53,15 @@ if TYPE_CHECKING:
     from torq_studio.persistence.factory_store import FactoryStore
     from torq_studio.runtime.registry import AgentRegistry
 
+
+@dataclass
+class _NullAsyncContext:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
 EVENT_DEV_TASK_STARTED = "developer.task_started"
 EVENT_DEV_CONTEXT_BUILT = "developer.context_built"
 EVENT_DEV_CHANGE_PROPOSED = "developer.change_proposed"
@@ -81,6 +90,7 @@ class DeveloperTaskOutcome:
     report_artifact: ArtifactEnvelope | None = None
     changeset_artifact: ArtifactEnvelope | None = None
     validation_artifact: ArtifactEnvelope | None = None
+    changeset: CodeChangeSet | None = None
     requires_human_attention: bool = False
     attention_reason: str | None = None
 
@@ -148,6 +158,7 @@ class DeveloperExecutionManager:
         task_input: DeveloperTaskInput,
         stage_items: Sequence[WorkItem],
         workspace_policy: WorkspacePolicy,
+        execution_workspace_root: Path | None = None,
     ) -> EngineeringPlan:
         """Enforce all 15 Phase 5 pre-execution authorization checks."""
         if project is None or project.project_id != task_input.project_id:
@@ -157,9 +168,14 @@ class DeveloperExecutionManager:
                 stage=stage.stage_id,
             )
 
-        if str(workspace_policy.authorized_project_root) != str(project.workspace_root):
+        expected_root = (
+            str(execution_workspace_root.resolve())
+            if execution_workspace_root is not None
+            else str(project.workspace_root)
+        )
+        if str(workspace_policy.authorized_project_root) != expected_root:
             raise WorkspaceSecurityError(
-                "Task target workspace does not match authorized Project workspace_root.",
+                "Task target workspace does not match authorized execution workspace root.",
                 safe_detail="workspace mismatch",
             )
         if list(task_input.allowed_workspace_roots) != [project.workspace_root]:
@@ -359,11 +375,19 @@ class DeveloperExecutionManager:
         item: WorkItem,
         stage_items: Sequence[WorkItem],
         workspace_policy: WorkspacePolicy | None = None,
+        execution_workspace_root: Path | None = None,
+        lease_id: str | None = None,
+        lease_generation: int | None = None,
+        lease_manager: Any | None = None,
+        ownership_claim: Any | None = None,
+        ownership_manager: Any | None = None,
+        resource_manager: Any | None = None,
+        execution_id_override: str | None = None,
         cancellation_event: asyncio.Event | None = None,
     ) -> DeveloperTaskOutcome:
         """Execute a single authorized Developer task with bounded correction and artifacts."""
         t0 = time.monotonic()
-        execution_id = f"exec-{uuid.uuid4().hex[:12]}"
+        execution_id = execution_id_override or f"exec-{uuid.uuid4().hex[:12]}"
         item.execution_id = execution_id
         self.store.save_work_item(item)
 
@@ -382,8 +406,13 @@ class DeveloperExecutionManager:
         payload_data["execution_id"] = execution_id
         task_input = DeveloperTaskInput.model_validate(payload_data)
 
+        effective_ws_root = (
+            execution_workspace_root.resolve()
+            if execution_workspace_root is not None
+            else Path(project.workspace_root)
+        )
         policy = workspace_policy or WorkspacePolicy(
-            authorized_project_root=Path(project.workspace_root),
+            authorized_project_root=effective_ws_root,
             allowed_task_target_files=tuple(task_input.target_files),
         )
         guard = PathGuard(policy)
@@ -422,9 +451,10 @@ class DeveloperExecutionManager:
                     "related_component_ids": list(task_input.related_component_ids),
                 },
             )
-            if env.artifact_id not in stage.output_artifact_ids:
-                stage.output_artifact_ids.append(env.artifact_id)
-                self.store.update_stage(stage)
+            updated_outputs = self.store.append_stage_output_artifact(
+                run.workflow_id, stage.stage_id, env.artifact_id
+            )
+            stage.output_artifact_ids = updated_outputs
             return env
 
         # 1. Verify all 15 authorization invariants
@@ -437,6 +467,7 @@ class DeveloperExecutionManager:
                 task_input=task_input,
                 stage_items=stage_items,
                 workspace_policy=policy,
+                execution_workspace_root=execution_workspace_root,
             )
         except Exception as exc:
             report = DeveloperExecutionReport(
@@ -601,7 +632,7 @@ class DeveloperExecutionManager:
             inv = AgentInvocation(
                 execution_id=f"{execution_id}-a{attempt}",
                 agent_id=DEVELOPER_AGENT_ID,
-                workspace_root=project.workspace_root,
+                workspace_root=str(effective_ws_root),
                 project_id=project.project_id,
                 workflow_id=run.workflow_id,
                 task_id=item.work_item_id,
@@ -749,6 +780,79 @@ class DeveloperExecutionManager:
                         f"Applied changeset limit ({self.max_applied_changesets}) exhausted."
                     )
                     break
+
+                # Phase 8 lease fencing & FileOwnershipManager scope verification
+                try:
+                    if lease_id is not None and lease_generation is not None:
+                        fencing_ok = self.store.verify_lease_fencing(
+                            lease_id=lease_id,
+                            expected_generation=lease_generation,
+                        )
+                        if not fencing_ok:
+                            raise WorkspaceSecurityError(
+                                f"Execution lease '{lease_id}' (gen={lease_generation}) "
+                                "expired or superseded; refusing workspace write.",
+                                safe_detail="stale_lease_write_blocked",
+                            )
+                    if ownership_manager is not None and ownership_claim is not None:
+                        ownership_manager.verify_claim_and_proposed_paths(
+                            claim=ownership_claim,
+                            expected_fencing_token=lease_generation
+                            or ownership_claim.fencing_token,
+                            workspace_root=guard.root,
+                            proposed_paths=[ch.relative_path for ch in proposal.proposed_changes],
+                            allow_studio_repo_root=policy.allow_self_studio_workspace,
+                        )
+                except Exception as sec_exc:
+                    self._emit(
+                        workflow_id=run.workflow_id,
+                        project_id=project.project_id,
+                        stage_id=stage.stage_id,
+                        work_item_id=item.work_item_id,
+                        event_type=EVENT_DEV_CHANGE_REJECTED,
+                        actor_type="development_engine",
+                        actor_id="file_ownership_manager",
+                        safe_metadata={
+                            "execution_id": execution_id,
+                            "task_id": task_input.task_id,
+                            "security_violation": True,
+                            "error": str(sec_exc),
+                        },
+                        message=f"Rejected change due to lease/ownership guard: {sec_exc}",
+                    )
+                    self._rollback_if_needed(
+                        change_mgr,
+                        task_snapshot,
+                        cumulative_post_hashes,
+                        run.workflow_id,
+                        project.project_id,
+                        stage.stage_id,
+                        item.work_item_id,
+                        str(sec_exc),
+                    )
+                    return self._finalize_outcome(
+                        status=ExecutionOutcomeStatus.FAILED,
+                        agent_status=AgentStatus.AUTHORIZATION_FAILED,
+                        task_input=task_input,
+                        execution_id=execution_id,
+                        project=project,
+                        run=run,
+                        stage=stage,
+                        item=item,
+                        started_at=started_at,
+                        t0=t0,
+                        summary=proposal.implementation_summary,
+                        records=all_records,
+                        commands=all_command_results,
+                        failures=[str(sec_exc)],
+                        retry_count=retry_count,
+                        model_res=last_model_result,
+                        changeset=latest_changeset,
+                        existing_changeset_artifact=persisted_changeset_env,
+                        requires_human_attention=True,
+                        attention_reason=str(sec_exc),
+                        persist_fn=_persist_artifact,
+                    )
 
                 outcome = change_mgr.apply_changes(
                     project_id=project.project_id,
@@ -933,7 +1037,13 @@ class DeveloperExecutionManager:
                         message=f"Running sandbox command '{cmd_req.executable}'",
                     )
 
-                batch = await validator_runner.run_validation_commands(commands_to_run)
+                sbx_ctx = (
+                    resource_manager.reserve_sandbox_slot()
+                    if resource_manager is not None
+                    else _NullAsyncContext()
+                )
+                async with sbx_ctx:
+                    batch = await validator_runner.run_validation_commands(commands_to_run)
                 total_commands_run += len(commands_to_run)
                 all_command_results.extend(batch.results)
                 for cmd_res in batch.results:
@@ -1363,6 +1473,7 @@ class DeveloperExecutionManager:
             report_artifact=rpt_env,
             changeset_artifact=chg_env,
             validation_artifact=val_env,
+            changeset=changeset,
             requires_human_attention=requires_human_attention,
             attention_reason=attention_reason,
         )

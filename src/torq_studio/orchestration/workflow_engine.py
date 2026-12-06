@@ -48,6 +48,7 @@ from torq_studio.runtime.executor import ExecutionCancelledError
 if TYPE_CHECKING:
     import asyncio
 
+    from torq_studio.concurrency.controller import ConcurrencyController
     from torq_studio.development.execution_manager import DeveloperExecutionManager
     from torq_studio.orchestration.approval_manager import ApprovalManager
     from torq_studio.orchestration.scheduler import AgentScheduler
@@ -71,6 +72,7 @@ class WorkflowEngine:
         developer_manager: DeveloperExecutionManager | None = None,
         quality_coordinator: QualityWorkflowCoordinator | None = None,
         composition_service: WorkflowCompositionService | None = None,
+        concurrency_controller: ConcurrencyController | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
@@ -80,6 +82,7 @@ class WorkflowEngine:
         self._developer_manager = developer_manager
         self._quality_coordinator = quality_coordinator
         self._composition_service = composition_service
+        self._concurrency_controller = concurrency_controller
         self._pause_flags: set[str] = set()
 
     def _get_composition_service(self) -> WorkflowCompositionService:
@@ -808,7 +811,106 @@ class WorkflowEngine:
                 feedback=change_feedback.get(active_stage.stage_id),
             )
 
-            while True:
+            use_parallel_impl = (
+                active_stage.stage_id in {"implementation", "software_implementation"}
+                and self._concurrency_controller is not None
+                and self._concurrency_controller.policy.enabled
+                and bool(stage_items)
+                and any(wi.assigned_agent_id == "developer_agent" for wi in stage_items)
+            )
+            if use_parallel_impl:
+                assert self._concurrency_controller is not None
+                p_outcome = await self._concurrency_controller.execute_implementation_stage(
+                    project=project,
+                    run=run,
+                    stage=active_stage,
+                    pause_requested=lambda wf_id: wf_id in self._pause_flags,
+                    cancellation_event=cancellation_event,
+                )
+                run = self._require_run(workflow_id)
+                active_stage = next(
+                    st
+                    for st in self._store.get_stages(workflow_id)
+                    if st.stage_id == active_stage.stage_id
+                )
+                run.metadata["concurrency_metrics"] = p_outcome.metrics.model_dump(mode="json")
+                run.metadata["parallel_fallback_reasons"] = list(p_outcome.fallback_reasons)
+                run.metadata["peak_concurrent_developers"] = (
+                    p_outcome.metrics.peak_concurrent_developers
+                )
+                self._store.update_workflow_run(run)
+
+                if p_outcome.cancelled:
+                    return self.cancel_workflow(
+                        workflow_id,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=p_outcome.failure_reason or "parallel execution cancelled",
+                    )
+                if p_outcome.paused:
+                    self._pause_flags.discard(workflow_id)
+                    return self.pause_workflow(
+                        workflow_id,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=p_outcome.failure_reason or "parallel execution paused",
+                    )
+                if p_outcome.requires_human_attention:
+                    self._approvals.create_approval_request(
+                        workflow_id=workflow_id,
+                        stage_id=active_stage.stage_id,
+                        artifact_id=p_outcome.attention_artifact_id,
+                        artifact_version=p_outcome.attention_artifact_version,
+                        approval_type=ApprovalType.STAGE_GATE,
+                        project_id=project.project_id,
+                    )
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.WAITING_FOR_APPROVAL,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=(
+                            p_outcome.attention_reason
+                            or "parallel conflict or intervention required"
+                        ),
+                    )
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.WAITING_FOR_APPROVAL,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=(
+                            p_outcome.attention_reason
+                            or "parallel conflict or intervention required"
+                        ),
+                    )
+                if not p_outcome.succeeded:
+                    err_text = p_outcome.failure_reason or "parallel implementation failed"
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = err_text
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=err_text,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+                # Parallel implementation stage done; fall through to summary/completion
+
+            while not use_parallel_impl:
                 if cancellation_event is not None and cancellation_event.is_set():
                     return self.cancel_workflow(
                         workflow_id,

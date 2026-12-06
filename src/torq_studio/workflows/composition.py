@@ -568,6 +568,11 @@ class WorkflowCompositionService:
                 child_run.status.value if child_run is not None else "missing"
             )
 
+        active_leases = self.store.list_execution_leases(workflow_id=workflow_id, status="active")
+        active_claims = self.store.list_workspace_claims(workflow_id=workflow_id, status="active")
+        batches = self.store.list_parallel_batches(workflow_id)
+        conflicts = self.store.list_conflict_reports(workflow_id)
+
         return {
             "workflow_id": run.workflow_id,
             "project_id": run.project_id,
@@ -612,6 +617,23 @@ class WorkflowCompositionService:
             "child_workflow_statuses": child_statuses,
             "delivery_ready": bool(run.metadata.get("delivery_ready", False)),
             "handoff_status": run.metadata.get("handoff_status"),
+            "parallel_execution": {
+                "active_task_count": len(active_leases),
+                "executing_work_item_ids": [
+                    str(lease_row["work_item_id"]) for lease_row in active_leases
+                ],
+                "queued_work_item_ids": [
+                    wi.work_item_id
+                    for wi in work_items
+                    if wi.status in {WorkItemStatus.PENDING, WorkItemStatus.READY}
+                ],
+                "active_leases": active_leases,
+                "active_claims": active_claims,
+                "latest_batch_status": str(batches[-1]["status"]) if batches else None,
+                "conflict_alerts": [str(c["details"]) for c in conflicts],
+                "fallback_reasons": run.metadata.get("parallel_fallback_reasons", []),
+                "metrics": run.metadata.get("concurrency_metrics"),
+            },
             "failure_reason": run.failure_reason,
             "classification": (
                 self.classifier.classify(

@@ -141,12 +141,92 @@ class QualityPolicyError(StudioError):
         self.policy_name = policy_name
 
 
+class ConcurrencyError(StudioError):
+    """Raised on concurrency limit, scheduling, or resource reservation failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        workflow_id: str | None = None,
+        work_item_id: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(message, safe_detail=safe_detail)
+        self.workflow_id = workflow_id
+        self.work_item_id = work_item_id
+
+
+class LeaseConflictError(ConcurrencyError):
+    """Raised when an execution lease is missing, stale, expired, or double-claimed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        lease_id: str | None = None,
+        expected_generation: int | None = None,
+        workflow_id: str | None = None,
+        work_item_id: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            workflow_id=workflow_id,
+            work_item_id=work_item_id,
+            safe_detail=safe_detail,
+        )
+        self.lease_id = lease_id
+        self.expected_generation = expected_generation
+
+
+class OwnershipConflictError(ConcurrencyError):
+    """Raised when file ownership claims conflict or a path escapes claimed scope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicting_paths: list[str] | None = None,
+        workflow_id: str | None = None,
+        work_item_id: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            workflow_id=workflow_id,
+            work_item_id=work_item_id,
+            safe_detail=safe_detail,
+        )
+        self.conflicting_paths = list(conflicting_paths or [])
+
+
+class MergeConflictError(StudioError):
+    """Raised when deterministic batch integration detects conflicting or stale edits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflict_id: str | None = None,
+        affected_paths: list[str] | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(message, safe_detail=safe_detail)
+        self.conflict_id = conflict_id
+        self.affected_paths = list(affected_paths or [])
+
+
 __all__ = [
     "AgentExecutionError",
     "ApprovalRequiredError",
     "ArtifactValidationError",
     "CommandPolicyError",
+    "ConcurrencyError",
     "DependencyResolutionError",
+    "LeaseConflictError",
+    "MergeConflictError",
+    "OwnershipConflictError",
     "QualityPolicyError",
     "StudioError",
     "WorkflowError",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from torq_code.agent.events import RunEventBroadcaster
@@ -34,6 +35,7 @@ class StudioEventEmitter:
     def __init__(self, broadcaster: RunEventBroadcaster | None = None) -> None:
         self._broadcaster = broadcaster or RunEventBroadcaster.get_instance()
         self._history: dict[str, list[AgentExecutionEvent]] = {}
+        self._lock = threading.Lock()
 
     def emit(
         self,
@@ -63,16 +65,17 @@ class StudioEventEmitter:
             data=safe_data,
         )
 
-        if invocation.execution_id not in self._history:
-            if len(self._history) >= _MAX_TRACKED_EXECUTIONS:
-                oldest = next(iter(self._history))
-                self._history.pop(oldest, None)
-            self._history[invocation.execution_id] = []
+        with self._lock:
+            if invocation.execution_id not in self._history:
+                if len(self._history) >= _MAX_TRACKED_EXECUTIONS:
+                    oldest = next(iter(self._history))
+                    self._history.pop(oldest, None)
+                self._history[invocation.execution_id] = []
 
-        bucket = self._history[invocation.execution_id]
-        bucket.append(event)
-        if len(bucket) > _MAX_EVENTS_PER_EXECUTION:
-            del bucket[:-_MAX_EVENTS_PER_EXECUTION]
+            bucket = self._history[invocation.execution_id]
+            bucket.append(event)
+            if len(bucket) > _MAX_EVENTS_PER_EXECUTION:
+                del bucket[:-_MAX_EVENTS_PER_EXECUTION]
 
         payload = {
             "execution_id": invocation.execution_id,

@@ -1257,8 +1257,11 @@ def compose_full_sdlc_factory(
     max_qa_remediation_cycles: int = 2,
     allow_studio_repo_root: bool = False,
     enabled_states: dict[str, bool] | None = None,
+    concurrency_policy: Any | None = None,
 ) -> FactoryOrchestrator:
     """Compose a complete ``FactoryOrchestrator`` with all 8 specialists & quality pipeline."""
+    from torq_studio.concurrency.controller import ConcurrencyController
+    from torq_studio.concurrency.recovery import ConcurrencyRecoveryService
     from torq_studio.development.execution_manager import DeveloperExecutionManager
     from torq_studio.orchestration.approval_manager import ApprovalManager
     from torq_studio.orchestration.events import WorkflowEventBus
@@ -1287,7 +1290,6 @@ def compose_full_sdlc_factory(
     artifact_store = ArtifactStore(store, settings=resolved_settings)
     event_bus = WorkflowEventBus(store)
     approvals = ApprovalManager(store, artifact_store, event_bus)
-    scheduler = AgentScheduler(registry, store, event_bus, resolved_settings)
     dev_mgr = DeveloperExecutionManager(
         settings=resolved_settings,
         registry=registry,
@@ -1297,6 +1299,23 @@ def compose_full_sdlc_factory(
         command_policy=command_policy,
         sandbox_runner_factory=sandbox_runner_factory,
         max_correction_cycles=max_correction_cycles,
+    )
+    concurrency_controller = ConcurrencyController(
+        settings=resolved_settings,
+        store=store,
+        event_bus=event_bus,
+        developer_manager=dev_mgr,
+        policy=concurrency_policy,
+        allow_studio_repo_root=allow_studio_repo_root,
+    )
+    executor.set_resource_manager(concurrency_controller.resources)
+    scheduler = AgentScheduler(
+        registry,
+        store,
+        event_bus,
+        resolved_settings,
+        concurrency_policy=concurrency_controller.policy,
+        resource_manager=concurrency_controller.resources,
     )
     quality_coord = QualityWorkflowCoordinator(
         settings=resolved_settings,
@@ -1333,8 +1352,19 @@ def compose_full_sdlc_factory(
         developer_manager=dev_mgr,
         quality_coordinator=quality_coord,
         composition_service=composition_service,
+        concurrency_controller=concurrency_controller,
     )
-    recovery = RecoveryManager(store, approvals, event_bus)
+    concurrency_recovery = ConcurrencyRecoveryService(
+        store=store,
+        artifact_store=artifact_store,
+        event_bus=event_bus,
+    )
+    recovery = RecoveryManager(
+        store,
+        approvals,
+        event_bus,
+        concurrency_recovery=concurrency_recovery,
+    )
     return FactoryOrchestrator(
         settings=resolved_settings,
         store=store,

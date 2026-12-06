@@ -46,12 +46,13 @@ def test_package_import_and_distribution_metadata() -> None:
 
 
 def test_studio_settings_secure_defaults() -> None:
-    """StudioSettings preserves local-only privacy defaults and Phase 1 sequential bounds."""
+    """StudioSettings preserves local-only privacy defaults and Phase 8 concurrency defaults."""
     settings = StudioSettings(_env_file=None)
     assert settings.allow_cloud_inference is False
     assert settings.allow_cloud_code_context is False
     assert settings.allow_paid_providers is False
-    assert settings.max_concurrent_developers == 1
+    assert settings.max_concurrent_developers == 2
+    assert settings.max_concurrent_agents == 2
     assert settings.max_workflow_steps == 50
     assert settings.max_workflow_retries == 3
     assert settings.agent_execution_timeout_seconds == 300
@@ -61,9 +62,9 @@ def test_studio_settings_secure_defaults() -> None:
 
 
 def test_studio_settings_rejects_unsafe_concurrency_and_paths(tmp_path: Path) -> None:
-    """Phase 1 forbids concurrent developer > 1 and unsafe artifact/workspace paths."""
+    """Rejects concurrent developer > hard ceiling (4) and unsafe artifact/workspace paths."""
     with pytest.raises(ValidationError):
-        StudioSettings(_env_file=None, max_concurrent_developers=2)
+        StudioSettings(_env_file=None, max_concurrent_developers=5)
 
     with pytest.raises(ValidationError):
         StudioSettings(_env_file=None, artifact_storage_relpath="../outside")
