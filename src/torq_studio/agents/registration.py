@@ -118,6 +118,200 @@ def register_phase4_specialists(
     return target_registry
 
 
+def register_phase6_specialists(
+    *,
+    settings: StudioSettings | None = None,
+    gateway: ModelGateway | None = None,
+    tool_registry: ToolRegistry | None = None,
+    executor: AgentExecutor | None = None,
+    registry: AgentRegistry | None = None,
+    context_builder: AgentContextBuilder | None = None,
+    validator: StructuredOutputValidator | None = None,
+    emitter: StudioEventEmitter | None = None,
+    model_preferences: ModelPreference | None = None,
+    execution_budget: ExecutionBudget | None = None,
+    enabled_states: dict[str, bool] | None = None,
+) -> AgentRegistry:
+    """Explicitly register the four Phase 6 quality specialists idempotently.
+
+    Performs zero network calls, zero dynamic module imports, and remains safe
+    when external LLM API keys or Docker are unavailable.
+    """
+    from torq_studio.agents.code_reviewer import (
+        CodeReviewerAgent,
+        build_code_reviewer_definition,
+    )
+    from torq_studio.agents.debugger import DebuggerAgent, build_debugger_agent_definition
+    from torq_studio.agents.documentation import (
+        DocumentationAgent,
+        build_documentation_agent_definition,
+    )
+    from torq_studio.agents.qa_engineer import (
+        QAEngineerAgent,
+        build_qa_engineer_definition,
+    )
+    from torq_studio.quality.contracts import (
+        CODE_REVIEWER_ID,
+        DEBUGGER_AGENT_ID,
+        DOCUMENTATION_AGENT_ID,
+        QA_ENGINEER_ID,
+    )
+
+    resolved_settings = settings or StudioSettings()
+    resolved_tools = tool_registry or create_default_registry()
+    resolved_emitter = emitter or StudioEventEmitter()
+    if executor is None:
+        resolved_gateway = gateway or ModelGateway(resolved_settings)
+        resolved_executor = AgentExecutor(
+            resolved_settings,
+            resolved_gateway,
+            resolved_tools,
+            emitter=resolved_emitter,
+        )
+    else:
+        resolved_executor = executor
+
+    target_registry = registry or AgentRegistry(tool_registry=resolved_tools)
+    states = enabled_states or {}
+
+    rev_def = build_code_reviewer_definition(
+        enabled=states.get(CODE_REVIEWER_ID, True),
+        model_preferences=model_preferences,
+        execution_budget=execution_budget,
+    )
+    qa_def = build_qa_engineer_definition(
+        enabled=states.get(QA_ENGINEER_ID, True),
+        model_preferences=model_preferences,
+        execution_budget=execution_budget,
+    )
+    dbg_def = build_debugger_agent_definition(
+        enabled=states.get(DEBUGGER_AGENT_ID, True),
+        model_preferences=model_preferences,
+        execution_budget=execution_budget,
+    )
+    doc_def = build_documentation_agent_definition(
+        enabled=states.get(DOCUMENTATION_AGENT_ID, True),
+        model_preferences=model_preferences,
+        execution_budget=execution_budget,
+    )
+
+    specialists = (
+        CodeReviewerAgent(
+            resolved_executor,
+            resolved_settings,
+            definition=rev_def,
+            context_builder=context_builder,
+            validator=validator,
+            emitter=resolved_emitter,
+        ),
+        QAEngineerAgent(
+            resolved_executor,
+            resolved_settings,
+            definition=qa_def,
+            context_builder=context_builder,
+            validator=validator,
+            emitter=resolved_emitter,
+        ),
+        DebuggerAgent(
+            resolved_executor,
+            resolved_settings,
+            definition=dbg_def,
+            context_builder=context_builder,
+            validator=validator,
+            emitter=resolved_emitter,
+        ),
+        DocumentationAgent(
+            resolved_executor,
+            resolved_settings,
+            definition=doc_def,
+            context_builder=context_builder,
+            validator=validator,
+            emitter=resolved_emitter,
+        ),
+    )
+    for agent in specialists:
+        if not target_registry.exists(agent.definition.agent_id):
+            target_registry.register_agent(agent)
+    return target_registry
+
+
+def register_all_specialists(
+    *,
+    settings: StudioSettings | None = None,
+    gateway: ModelGateway | None = None,
+    tool_registry: ToolRegistry | None = None,
+    executor: AgentExecutor | None = None,
+    registry: AgentRegistry | None = None,
+    context_builder: AgentContextBuilder | None = None,
+    validator: StructuredOutputValidator | None = None,
+    emitter: StudioEventEmitter | None = None,
+    model_preferences: ModelPreference | None = None,
+    execution_budget: ExecutionBudget | None = None,
+    enabled_states: dict[str, bool] | None = None,
+) -> AgentRegistry:
+    """Register all eight TORQ STUDIO specialists (Phases 4, 5, and 6) idempotently."""
+    from torq_studio.development.contracts import DEVELOPER_AGENT_ID
+    from torq_studio.development.workflow import register_developer_agent
+
+    resolved_settings = settings or StudioSettings()
+    resolved_tools = tool_registry or create_default_registry()
+    resolved_emitter = emitter or StudioEventEmitter()
+    if executor is None:
+        resolved_gateway = gateway or ModelGateway(resolved_settings)
+        resolved_executor = AgentExecutor(
+            resolved_settings,
+            resolved_gateway,
+            resolved_tools,
+            emitter=resolved_emitter,
+        )
+    else:
+        resolved_executor = executor
+
+    target = registry or AgentRegistry(tool_registry=resolved_tools)
+    states = enabled_states or {}
+
+    if not any(
+        target.exists(aid)
+        for aid in (REQUIREMENTS_ANALYST_ID, SOLUTION_ARCHITECT_ID, ENGINEERING_PLANNER_ID)
+    ):
+        register_phase4_specialists(
+            settings=resolved_settings,
+            tool_registry=resolved_tools,
+            executor=resolved_executor,
+            registry=target,
+            context_builder=context_builder,
+            validator=validator,
+            emitter=resolved_emitter,
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+            enabled_states=states,
+        )
+    if not target.exists(DEVELOPER_AGENT_ID):
+        register_developer_agent(
+            settings=resolved_settings,
+            tool_registry=resolved_tools,
+            executor=resolved_executor,
+            registry=target,
+            emitter=resolved_emitter,
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+            enabled=states.get(DEVELOPER_AGENT_ID, True),
+        )
+    register_phase6_specialists(
+        settings=resolved_settings,
+        tool_registry=resolved_tools,
+        executor=resolved_executor,
+        registry=target,
+        context_builder=context_builder,
+        validator=validator,
+        emitter=resolved_emitter,
+        model_preferences=model_preferences,
+        execution_budget=execution_budget,
+        enabled_states=states,
+    )
+    return target
+
+
 def compose_planning_factory(
     *,
     settings: StudioSettings | None = None,
@@ -154,5 +348,7 @@ def compose_planning_factory(
 
 __all__ = [
     "compose_planning_factory",
+    "register_all_specialists",
     "register_phase4_specialists",
+    "register_phase6_specialists",
 ]

@@ -127,12 +127,27 @@ class CommandPolicyError(StudioError):
         self.executable = executable
 
 
+class QualityPolicyError(StudioError):
+    """Raised when review, QA, debugging, or documentation policy invariants fail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        policy_name: str | None = None,
+        safe_detail: str | None = None,
+    ) -> None:
+        super().__init__(message, safe_detail=safe_detail)
+        self.policy_name = policy_name
+
+
 __all__ = [
     "AgentExecutionError",
     "ApprovalRequiredError",
     "ArtifactValidationError",
     "CommandPolicyError",
     "DependencyResolutionError",
+    "QualityPolicyError",
     "StudioError",
     "WorkflowError",
     "WorkflowTransitionError",

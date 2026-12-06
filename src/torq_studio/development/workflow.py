@@ -70,6 +70,84 @@ def build_software_implementation_workflow_definition() -> WorkflowDefinition:
     )
 
 
+def build_development_work_items(
+    *,
+    project_id: str,
+    workspace_root: str,
+    engineering_plan: EngineeringPlan,
+    engineering_plan_artifact_id: str,
+    engineering_plan_version: int,
+    stage_id: str = STAGE_SOFTWARE_IMPLEMENTATION,
+    workflow_id: str = "placeholder",
+    validation_commands_by_task: dict[str, list[StructuredCommandRequest]] | None = None,
+    target_files_by_task: dict[str, list[str]] | None = None,
+    context_artifact_ids: list[str] | None = None,
+    task_ids: list[str] | None = None,
+) -> list[WorkItem]:
+    """Convert approved ``EngineeringPlan`` tasks into ordered ``WorkItem`` records."""
+    selected = set(task_ids) if task_ids else None
+    task_to_wi = {
+        task.task_id: f"wi-{task.task_id.lower()}-{uuid.uuid4().hex[:6]}"
+        for task in engineering_plan.tasks
+    }
+    cmd_map = validation_commands_by_task or {}
+    targets_map = target_files_by_task or {}
+
+    work_items: list[WorkItem] = []
+    for order_idx, task_id in enumerate(engineering_plan.implementation_sequence):
+        if selected is not None and task_id not in selected:
+            continue
+        task = next(t for t in engineering_plan.tasks if t.task_id == task_id)
+        wi_id = task_to_wi[task_id]
+        wi_deps = [
+            task_to_wi[dep]
+            for dep in task.dependencies
+            if dep in task_to_wi and (selected is None or dep in selected)
+        ]
+        target_files = list(targets_map.get(task_id, []))
+        val_cmds = [c.model_dump(mode="json") for c in cmd_map.get(task_id, [])]
+
+        task_input = DeveloperTaskInput(
+            project_id=project_id,
+            workflow_id=workflow_id,
+            stage_id=stage_id,
+            work_item_id=wi_id,
+            execution_id="pending",
+            engineering_plan_artifact_id=engineering_plan_artifact_id,
+            engineering_plan_version=engineering_plan_version,
+            task_id=task.task_id,
+            task_description=task.description,
+            technical_instructions=task.technical_instructions,
+            acceptance_criteria=list(task.acceptance_criteria),
+            dependencies=list(task.dependencies),
+            related_requirement_ids=list(task.related_requirement_ids),
+            related_component_ids=list(task.related_component_ids),
+            expected_inputs=list(task.expected_inputs),
+            expected_outputs=list(task.expected_outputs),
+            target_files=target_files,
+            allowed_workspace_roots=[workspace_root],
+            validation_commands=[StructuredCommandRequest.model_validate(c) for c in val_cmds],
+            context_artifact_ids=list(context_artifact_ids or [engineering_plan_artifact_id]),
+        )
+        work_items.append(
+            WorkItem(
+                work_item_id=wi_id,
+                workflow_id=workflow_id,
+                stage_id=stage_id,
+                title=f"{task.task_id}: {task.title}",
+                description=task.description,
+                assigned_agent_id=DEVELOPER_AGENT_ID,
+                dependencies=wi_deps,
+                target_files=target_files,
+                acceptance_criteria=list(task.acceptance_criteria),
+                priority=max(-100, min(100, 100 - order_idx)),
+                input_payload=task_input.model_dump(mode="json"),
+                artifact_type="developer_execution_report",
+            )
+        )
+    return work_items
+
+
 def create_development_workflow(
     orchestrator: FactoryOrchestrator,
     *,
@@ -116,58 +194,18 @@ def create_development_workflow(
         )
 
     definition = build_software_implementation_workflow_definition()
-    task_to_wi = {
-        task.task_id: f"wi-{task.task_id.lower()}-{uuid.uuid4().hex[:6]}" for task in plan.tasks
-    }
-    cmd_map = validation_commands_by_task or {}
-    targets_map = target_files_by_task or {}
-
-    work_items: list[WorkItem] = []
-    for order_idx, task_id in enumerate(plan.implementation_sequence):
-        task = next(t for t in plan.tasks if t.task_id == task_id)
-        wi_id = task_to_wi[task_id]
-        wi_deps = [task_to_wi[dep] for dep in task.dependencies]
-        target_files = list(targets_map.get(task_id, []))
-        val_cmds = [c.model_dump(mode="json") for c in cmd_map.get(task_id, [])]
-
-        task_input = DeveloperTaskInput(
-            project_id=project.project_id,
-            workflow_id=workflow_id or "pending",
-            stage_id=STAGE_SOFTWARE_IMPLEMENTATION,
-            work_item_id=wi_id,
-            execution_id="pending",
-            engineering_plan_artifact_id=plan_env.artifact_id,
-            engineering_plan_version=plan_env.version,
-            task_id=task.task_id,
-            task_description=task.description,
-            technical_instructions=task.technical_instructions,
-            acceptance_criteria=list(task.acceptance_criteria),
-            dependencies=list(task.dependencies),
-            related_requirement_ids=list(task.related_requirement_ids),
-            related_component_ids=list(task.related_component_ids),
-            expected_inputs=list(task.expected_inputs),
-            expected_outputs=list(task.expected_outputs),
-            target_files=target_files,
-            allowed_workspace_roots=[project.workspace_root],
-            validation_commands=[StructuredCommandRequest.model_validate(c) for c in val_cmds],
-            context_artifact_ids=list(context_artifact_ids or [plan_env.artifact_id]),
-        )
-        work_items.append(
-            WorkItem(
-                work_item_id=wi_id,
-                workflow_id="placeholder",
-                stage_id=STAGE_SOFTWARE_IMPLEMENTATION,
-                title=f"{task.task_id}: {task.title}",
-                description=task.description,
-                assigned_agent_id=DEVELOPER_AGENT_ID,
-                dependencies=wi_deps,
-                target_files=target_files,
-                acceptance_criteria=list(task.acceptance_criteria),
-                priority=max(-100, min(100, 100 - order_idx)),
-                input_payload=task_input.model_dump(mode="json"),
-                artifact_type="developer_execution_report",
-            )
-        )
+    work_items = build_development_work_items(
+        project_id=project.project_id,
+        workspace_root=project.workspace_root,
+        engineering_plan=plan,
+        engineering_plan_artifact_id=plan_env.artifact_id,
+        engineering_plan_version=plan_env.version,
+        stage_id=STAGE_SOFTWARE_IMPLEMENTATION,
+        workflow_id=workflow_id or "placeholder",
+        validation_commands_by_task=validation_commands_by_task,
+        target_files_by_task=target_files_by_task,
+        context_artifact_ids=context_artifact_ids,
+    )
 
     run = orchestrator.create_workflow(
         project_id=project.project_id,
@@ -334,9 +372,7 @@ def compose_development_factory(
     resolved_tools = tool_registry or create_default_registry()
     resolved_gateway = gateway or ModelGateway(resolved_settings)
     emitter = StudioEventEmitter()
-    executor = AgentExecutor(
-        resolved_settings, resolved_gateway, resolved_tools, emitter=emitter
-    )
+    executor = AgentExecutor(resolved_settings, resolved_gateway, resolved_tools, emitter=emitter)
 
     registry = AgentRegistry(tool_registry=resolved_tools)
     if include_phase4_specialists:
@@ -400,6 +436,7 @@ __all__ = [
     "SOFTWARE_IMPLEMENTATION_WORKFLOW_NAME",
     "STAGE_SOFTWARE_IMPLEMENTATION",
     "build_development_execution_summary",
+    "build_development_work_items",
     "build_software_implementation_workflow_definition",
     "compose_development_factory",
     "create_development_workflow",

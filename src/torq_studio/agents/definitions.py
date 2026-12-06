@@ -207,12 +207,44 @@ def build_phase4_specialist_definitions(
     )
 
 
+def build_phase6_specialist_definitions(
+    *,
+    model_preferences: ModelPreference | None = None,
+    execution_budget: ExecutionBudget | None = None,
+) -> tuple[AgentDefinition, AgentDefinition, AgentDefinition, AgentDefinition]:
+    """Return all four Phase 6 specialist ``AgentDefinition`` objects."""
+    from torq_studio.agents.code_reviewer.definitions import build_code_reviewer_definition
+    from torq_studio.agents.debugger.definitions import build_debugger_agent_definition
+    from torq_studio.agents.documentation.definitions import build_documentation_agent_definition
+    from torq_studio.agents.qa_engineer.definitions import build_qa_engineer_definition
+
+    return (
+        build_code_reviewer_definition(
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+        ),
+        build_qa_engineer_definition(
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+        ),
+        build_debugger_agent_definition(
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+        ),
+        build_documentation_agent_definition(
+            model_preferences=model_preferences,
+            execution_budget=execution_budget,
+        ),
+    )
+
+
 __all__ = [
     "DENIED_MUTATION_AND_EXECUTION_TOOLS",
     "READ_ONLY_ANALYSIS_TOOLS",
     "READ_ONLY_ARCHITECTURE_TOOLS",
     "build_engineering_planner_definition",
     "build_phase4_specialist_definitions",
+    "build_phase6_specialist_definitions",
     "build_readonly_permission_profile",
     "build_requirements_analyst_definition",
     "build_solution_architect_definition",

@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from torq_studio.agents.code_reviewer import (
+    CODE_REVIEWER_ALLOWED_TOOLS,
+    CODE_REVIEWER_PROMPT_VERSION,
+    CodeReviewerAgent,
+    build_code_reviewer_definition,
+)
 from torq_studio.agents.contracts import (
     ENGINEERING_PLANNER_ID,
     REQUIREMENTS_ANALYST_ID,
@@ -54,12 +60,19 @@ from torq_studio.agents.contracts import (
     validate_architecture_against_requirements,
     validate_plan_against_upstream,
 )
+from torq_studio.agents.debugger import (
+    DEBUGGER_ALLOWED_TOOLS,
+    DEBUGGER_PROMPT_VERSION,
+    DebuggerAgent,
+    build_debugger_agent_definition,
+)
 from torq_studio.agents.definitions import (
     DENIED_MUTATION_AND_EXECUTION_TOOLS,
     READ_ONLY_ANALYSIS_TOOLS,
     READ_ONLY_ARCHITECTURE_TOOLS,
     build_engineering_planner_definition,
     build_phase4_specialist_definitions,
+    build_phase6_specialist_definitions,
     build_readonly_permission_profile,
     build_requirements_analyst_definition,
     build_solution_architect_definition,
@@ -72,6 +85,12 @@ from torq_studio.agents.developer import (
     DeveloperAgent,
     build_developer_agent_definition,
 )
+from torq_studio.agents.documentation import (
+    DOCUMENTATION_ALLOWED_TOOLS,
+    DOCUMENTATION_PROMPT_VERSION,
+    DocumentationAgent,
+    build_documentation_agent_definition,
+)
 from torq_studio.agents.engineering_planner import EngineeringPlannerAgent
 from torq_studio.agents.prompts import (
     ENGINEERING_PLANNER_PROMPT_VERSION,
@@ -81,9 +100,17 @@ from torq_studio.agents.prompts import (
     PromptSpec,
     get_prompt_spec,
 )
+from torq_studio.agents.qa_engineer import (
+    QA_ENGINEER_ALLOWED_TOOLS,
+    QA_ENGINEER_PROMPT_VERSION,
+    QAEngineerAgent,
+    build_qa_engineer_definition,
+)
 from torq_studio.agents.registration import (
     compose_planning_factory,
+    register_all_specialists,
     register_phase4_specialists,
+    register_phase6_specialists,
 )
 from torq_studio.agents.requirements_analyst import RequirementsAnalystAgent
 from torq_studio.agents.solution_architect import SolutionArchitectAgent
@@ -105,14 +132,22 @@ __all__ = [
     "ARTIFACT_TYPE_ARCHITECTURE",
     "ARTIFACT_TYPE_ENGINEERING_PLAN",
     "ARTIFACT_TYPE_REQUIREMENTS",
+    "CODE_REVIEWER_ALLOWED_TOOLS",
+    "CODE_REVIEWER_PROMPT_VERSION",
+    "DEBUGGER_ALLOWED_TOOLS",
+    "DEBUGGER_PROMPT_VERSION",
     "DENIED_MUTATION_AND_EXECUTION_TOOLS",
     "DEVELOPER_MODEL_READ_TOOLS",
     "DEVELOPER_PROMPT_VERSION",
+    "DOCUMENTATION_ALLOWED_TOOLS",
+    "DOCUMENTATION_PROMPT_VERSION",
     "ENGINEERING_PLANNER_ID",
     "ENGINEERING_PLANNER_PROMPT_VERSION",
     "INITIAL_PLANNING_WORKFLOW_ID",
     "INITIAL_PLANNING_WORKFLOW_NAME",
     "PROMPT_SPECS",
+    "QA_ENGINEER_ALLOWED_TOOLS",
+    "QA_ENGINEER_PROMPT_VERSION",
     "READ_ONLY_ANALYSIS_TOOLS",
     "READ_ONLY_ARCHITECTURE_TOOLS",
     "REQUIREMENTS_ANALYST_ID",
@@ -133,14 +168,17 @@ __all__ = [
     "ArchitectureSpecification",
     "ArtifactReference",
     "AssumptionItem",
+    "CodeReviewerAgent",
     "ComplexityEstimate",
     "ConfidenceLevel",
     "ConfirmationStatus",
     "ConstraintsBreakdown",
     "DataArchitecture",
     "DataEntity",
+    "DebuggerAgent",
     "DeliveryMilestone",
     "DeveloperAgent",
+    "DocumentationAgent",
     "EngineeringEpic",
     "EngineeringExecutiveSummary",
     "EngineeringPlan",
@@ -160,6 +198,7 @@ __all__ = [
     "ProjectDependency",
     "ProjectObjective",
     "PromptSpec",
+    "QAEngineerAgent",
     "RequirementCoverageEntry",
     "RequirementRisk",
     "RequirementsAnalysisInput",
@@ -173,10 +212,15 @@ __all__ = [
     "TechnologyDecision",
     "TestingStrategy",
     "assess_phase5_readiness",
+    "build_code_reviewer_definition",
+    "build_debugger_agent_definition",
     "build_developer_agent_definition",
+    "build_documentation_agent_definition",
     "build_engineering_planner_definition",
     "build_initial_planning_workflow_definition",
     "build_phase4_specialist_definitions",
+    "build_phase6_specialist_definitions",
+    "build_qa_engineer_definition",
     "build_readonly_permission_profile",
     "build_requirements_analyst_definition",
     "build_solution_architect_definition",
@@ -185,7 +229,9 @@ __all__ = [
     "default_specialist_budget",
     "default_specialist_model_preferences",
     "get_prompt_spec",
+    "register_all_specialists",
     "register_phase4_specialists",
+    "register_phase6_specialists",
     "validate_architecture_against_requirements",
     "validate_plan_against_upstream",
 ]

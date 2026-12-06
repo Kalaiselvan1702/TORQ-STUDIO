@@ -43,6 +43,7 @@ from torq_studio.orchestration.state_machine import (
     WorkflowStateMachine,
 )
 from torq_studio.runtime.contracts import AgentContextItem, AgentStatus
+from torq_studio.runtime.executor import ExecutionCancelledError
 
 if TYPE_CHECKING:
     import asyncio
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from torq_studio.orchestration.scheduler import AgentScheduler
     from torq_studio.persistence.artifact_store import ArtifactEnvelope, ArtifactStore
     from torq_studio.persistence.factory_store import FactoryStore
+    from torq_studio.quality.quality_workflow import QualityWorkflowCoordinator
 
 
 class WorkflowEngine:
@@ -66,6 +68,7 @@ class WorkflowEngine:
         event_bus: WorkflowEventBus,
         *,
         developer_manager: DeveloperExecutionManager | None = None,
+        quality_coordinator: QualityWorkflowCoordinator | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
@@ -73,6 +76,7 @@ class WorkflowEngine:
         self._scheduler = scheduler
         self._events = event_bus
         self._developer_manager = developer_manager
+        self._quality_coordinator = quality_coordinator
         self._pause_flags: set[str] = set()
 
     def request_pause(self, workflow_id: str) -> None:
@@ -706,6 +710,39 @@ class WorkflowEngine:
                 )
 
             stage_items = self._store.get_work_items(workflow_id, active_stage.stage_id)
+            if (
+                run.metadata.get("workflow_template") == "software_quality_delivery"
+                and active_stage.stage_id == "final_delivery"
+            ):
+                if self._quality_coordinator is None:
+                    raise WorkflowError(
+                        "Final delivery stage requires a configured QualityWorkflowCoordinator.",
+                        workflow_id=workflow_id,
+                        stage=active_stage.stage_id,
+                    )
+                await self._quality_coordinator.execute_final_delivery_stage(
+                    project=project, run=run, stage=active_stage
+                )
+            elif (
+                run.metadata.get("workflow_template") == "software_quality_delivery"
+                and active_stage.stage_id == "documentation_approval"
+            ):
+                if self._quality_coordinator is None:
+                    raise WorkflowError(
+                        "Documentation approval stage requires QualityWorkflowCoordinator.",
+                        workflow_id=workflow_id,
+                        stage=active_stage.stage_id,
+                    )
+                doc_env = self._quality_coordinator.prepare_documentation_approval_gate(
+                    project=project, run=run, stage=active_stage
+                )
+                if (
+                    doc_env is not None
+                    and doc_env.artifact_id not in active_stage.output_artifact_ids
+                ):
+                    active_stage.output_artifact_ids.append(doc_env.artifact_id)
+                    self._store.update_stage(active_stage)
+
             if not stage_items and active_stage.assigned_agent_id:
                 default_item = WorkItem(
                     work_item_id=f"wi-{uuid.uuid4().hex[:8]}",
@@ -812,6 +849,157 @@ class WorkflowEngine:
                     next_item,
                     feedback=change_feedback.get(active_stage.stage_id),
                 )
+                quality_managed_stages = {
+                    "code_review",
+                    "qa_testing",
+                    "conditional_debugging",
+                    "remediation",
+                    "re_review_retest",
+                    "documentation",
+                }
+                if active_stage.stage_id in quality_managed_stages and (
+                    run.metadata.get("workflow_template") == "software_quality_delivery"
+                    or self._quality_coordinator is not None
+                ):
+                    if self._quality_coordinator is None:
+                        raise WorkflowError(
+                            f"Quality stage '{active_stage.stage_id}' requires a configured "
+                            "QualityWorkflowCoordinator.",
+                            workflow_id=workflow_id,
+                            stage=active_stage.stage_id,
+                        )
+                    try:
+                        directive = await self._quality_coordinator.execute_stage_item(
+                            project=project,
+                            run=run,
+                            stage=active_stage,
+                            item=dispatch_item,
+                            stage_items=stage_items,
+                            cancellation_event=cancellation_event,
+                        )
+                    except ExecutionCancelledError:
+                        self._transition_work_item(
+                            next_item,
+                            project.project_id,
+                            WorkItemStatus.CANCELLED,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason="quality execution cancelled",
+                        )
+                        return self.cancel_workflow(
+                            workflow_id,
+                            actor_type=actor_type,
+                            actor_id=actor_id,
+                            reason="quality execution cancelled",
+                        )
+
+                    run = self._require_run(workflow_id)
+                    active_stage = next(
+                        st
+                        for st in self._store.get_stages(workflow_id)
+                        if st.stage_id == active_stage.stage_id
+                    )
+                    if directive.action in {"complete_item", "complete_item_continue"}:
+                        self._transition_work_item(
+                            next_item,
+                            project.project_id,
+                            WorkItemStatus.SUCCEEDED,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason=directive.reason,
+                            event_type=EVENT_WORK_ITEM_COMPLETED,
+                        )
+                        continue
+                    if directive.action == "loop_debugging":
+                        break
+                    if directive.action == "pause_approval":
+                        persisted_item = self._store.get_work_items(
+                            workflow_id, active_stage.stage_id
+                        )
+                        target_reset = next(
+                            (
+                                wi
+                                for wi in persisted_item
+                                if wi.work_item_id == next_item.work_item_id
+                            ),
+                            None,
+                        )
+                        if (
+                            target_reset is not None
+                            and target_reset.status != WorkItemStatus.SUCCEEDED
+                        ):
+                            target_reset.status = WorkItemStatus.PENDING
+                            self._store.save_work_item(target_reset)
+                        if not self._approvals.get_pending_approvals(workflow_id):
+                            latest_aid = (
+                                active_stage.output_artifact_ids[-1]
+                                if active_stage.output_artifact_ids
+                                else None
+                            )
+                            paused_ver: int | None = None
+                            if latest_aid:
+                                env_o = self._artifact_store.get_artifact(latest_aid)
+                                paused_ver = env_o.version if env_o else None
+                            self._approvals.create_approval_request(
+                                workflow_id=workflow_id,
+                                stage_id=active_stage.stage_id,
+                                artifact_id=latest_aid,
+                                artifact_version=paused_ver,
+                                approval_type=ApprovalType.STAGE_GATE,
+                                project_id=project.project_id,
+                            )
+                        self._transition_stage(
+                            active_stage,
+                            project.project_id,
+                            StageStatus.WAITING_FOR_APPROVAL,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason=directive.reason,
+                        )
+                        return self._transition_run(
+                            run,
+                            WorkflowStatus.WAITING_FOR_APPROVAL,
+                            actor_type="orchestrator",
+                            actor_id="workflow_engine",
+                            reason=directive.reason,
+                        )
+                    # directive.action == "fail"
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=directive.reason,
+                        event_type=EVENT_WORK_ITEM_FAILED,
+                    )
+                    newly_blocked = TaskDependencyResolver.propagate_failures(
+                        self._store.get_work_items(workflow_id, active_stage.stage_id)
+                    )
+                    for b_item in newly_blocked:
+                        self._store.save_work_item(b_item)
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=directive.reason,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = directive.reason
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=directive.reason,
+                        event_type=EVENT_WORKFLOW_FAILED,
+                    )
+
                 if next_item.assigned_agent_id == "developer_agent":
                     if self._developer_manager is None:
                         raise WorkflowError(
@@ -1005,9 +1193,7 @@ class WorkflowEngine:
                     )
                 else:
                     err_text = (
-                        exec_res.errors[0].message
-                        if exec_res.errors
-                        else exec_res.status.value
+                        exec_res.errors[0].message if exec_res.errors else exec_res.status.value
                     )
                     self._transition_work_item(
                         next_item,
@@ -1057,12 +1243,17 @@ class WorkflowEngine:
                     env_obj = self._artifact_store.get_artifact(latest_art_id)
                     latest_ver = env_obj.version if env_obj else None
 
+                apr_type = (
+                    ApprovalType.DELIVERY
+                    if active_stage.stage_id == "documentation_approval"
+                    else ApprovalType.STAGE_GATE
+                )
                 self._approvals.create_approval_request(
                     workflow_id=workflow_id,
                     stage_id=active_stage.stage_id,
                     artifact_id=latest_art_id,
                     artifact_version=latest_ver,
-                    approval_type=ApprovalType.STAGE_GATE,
+                    approval_type=apr_type,
                     project_id=project.project_id,
                 )
                 self._transition_stage(
@@ -1236,6 +1427,24 @@ class WorkflowEngine:
             )
 
         if decision == ApprovalStatus.APPROVED:
+            if self._quality_coordinator is not None:
+                if approval.stage_id == "remediation":
+                    rem_id = str(run.metadata.get("pending_remediation_id", approval.approval_id))
+                    self._quality_coordinator.remediation_manager.mark_remediation_approved(
+                        project_id=run.project_id,
+                        workflow_id=run.workflow_id,
+                        stage_id=approval.stage_id,
+                        remediation_id=rem_id,
+                        actor_id=actor_id,
+                    )
+                elif approval.stage_id == "documentation_approval" and approval.artifact_id:
+                    self._quality_coordinator.documentation_manager.emit_documentation_completed(
+                        project_id=run.project_id,
+                        workflow_id=run.workflow_id,
+                        stage_id=approval.stage_id,
+                        artifact_id=approval.artifact_id,
+                        actor_id=actor_id,
+                    )
             if stage.status == StageStatus.WAITING_FOR_APPROVAL:
                 remaining_items = [
                     wi
@@ -1310,6 +1519,26 @@ class WorkflowEngine:
                 wi.retry_count += 1
                 wi.completed_at = None
                 self._store.save_work_item(wi)
+
+            if approval.stage_id == "documentation_approval":
+                doc_stage = stages.get("documentation")
+                if doc_stage is not None and doc_stage.status == StageStatus.SUCCEEDED:
+                    doc_stage.retry_count += 1
+                    self._transition_stage(
+                        doc_stage,
+                        run.project_id,
+                        StageStatus.READY,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=feedback or "documentation revision requested",
+                    )
+                    for wi in self._store.get_work_items(run.workflow_id, "documentation"):
+                        wi.status = WorkItemStatus.PENDING
+                        wi.retry_count += 1
+                        wi.completed_at = None
+                        if feedback:
+                            wi.input_payload["revision_feedback"] = feedback
+                        self._store.save_work_item(wi)
             return approval, self._store.get_workflow_run(run.workflow_id) or run
 
         return approval, run
