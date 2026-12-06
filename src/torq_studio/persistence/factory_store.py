@@ -600,6 +600,53 @@ class FactoryStore:
             updated_at=_parse_dt(row["updated_at"]) or utc_now(),
         )
 
+    def list_projects(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        query: str | None = None,
+    ) -> tuple[list[Project], int]:
+        """List persisted projects with bounded pagination and safe case-insensitive search."""
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        pattern = f"%{query.strip().lower()}%" if query and query.strip() else None
+        with self.read_connection() as conn:
+            total_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM projects
+                WHERE (? IS NULL OR LOWER(name) LIKE ? OR LOWER(project_id) LIKE ?
+                       OR LOWER(workspace_root) LIKE ?)
+                """,
+                (pattern, pattern, pattern, pattern),
+            ).fetchone()
+            rows = conn.execute(
+                """
+                SELECT * FROM projects
+                WHERE (? IS NULL OR LOWER(name) LIKE ? OR LOWER(project_id) LIKE ?
+                       OR LOWER(workspace_root) LIKE ?)
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (pattern, pattern, pattern, pattern, safe_limit, safe_offset),
+            ).fetchall()
+        total = int(total_row["cnt"]) if total_row is not None else 0
+        items = [
+            Project.model_construct(
+                project_id=row["project_id"],
+                name=row["name"],
+                description=row["description"],
+                workspace_root=row["workspace_root"],
+                repository_path=row["repository_path"],
+                status=ProjectStatus(row["status"]),
+                metadata=_json_loads_safe(row["metadata_json"], {}),
+                created_at=_parse_dt(row["created_at"]) or utc_now(),
+                updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+            )
+            for row in rows
+        ]
+        return items, total
+
     # ── Workflow Definitions ──────────────────────────────────────────
 
     def save_workflow_definition(self, definition: WorkflowDefinition) -> WorkflowDefinition:
@@ -829,6 +876,55 @@ class FactoryStore:
                 ),
             ).fetchall()
         return [self._row_to_run(row) for row in rows]
+
+    def list_workflow_runs(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[WorkflowRun], int]:
+        """List workflow runs with optional filtering and pagination."""
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        pattern = f"%{query.strip().lower()}%" if query and query.strip() else None
+        with self.read_connection() as conn:
+            total_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM workflow_runs
+                WHERE (? IS NULL OR project_id = ?)
+                  AND (? IS NULL OR status = ?)
+                  AND (? IS NULL OR LOWER(workflow_id) LIKE ?
+                       OR LOWER(workflow_definition_id) LIKE ?)
+                """,
+                (project_id, project_id, status, status, pattern, pattern, pattern),
+            ).fetchone()
+            rows = conn.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE (? IS NULL OR project_id = ?)
+                  AND (? IS NULL OR status = ?)
+                  AND (? IS NULL OR LOWER(workflow_id) LIKE ?
+                       OR LOWER(workflow_definition_id) LIKE ?)
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (
+                    project_id,
+                    project_id,
+                    status,
+                    status,
+                    pattern,
+                    pattern,
+                    pattern,
+                    safe_limit,
+                    safe_offset,
+                ),
+            ).fetchall()
+        total = int(total_row["cnt"]) if total_row is not None else 0
+        return [self._row_to_run(row) for row in rows], total
 
     def update_workflow_run(
         self,
@@ -1320,6 +1416,237 @@ class FactoryStore:
                 )
             )
         return events
+
+    def list_agent_executions(
+        self,
+        *,
+        workflow_id: str | None = None,
+        agent_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List persisted agent execution records filtered optionally by workflow/agent."""
+        safe_limit = max(1, min(int(limit), 300))
+        safe_offset = max(0, int(offset))
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_executions
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR agent_id = ?)
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (workflow_id, workflow_id, agent_id, agent_id, safe_limit, safe_offset),
+            ).fetchall()
+        return [
+            {
+                "execution_id": row["execution_id"],
+                "workflow_id": row["workflow_id"],
+                "stage_id": row["stage_id"],
+                "work_item_id": row["work_item_id"],
+                "agent_id": row["agent_id"],
+                "status": row["status"],
+                "started_at": row["started_at"],
+                "completed_at": row["completed_at"],
+                "duration_ms": row["duration_ms"],
+                "requested_provider": row["requested_provider"],
+                "requested_model": row["requested_model"],
+                "actual_provider": row["actual_provider"],
+                "actual_model": row["actual_model"],
+                "fallback_used": bool(row["fallback_used"]),
+                "fallback_reason": row["fallback_reason"],
+                "iterations_used": int(row["iterations_used"]),
+                "tool_calls_used": int(row["tool_calls_used"]),
+                "validation_status": row["validation_status"],
+                "errors": _json_loads_safe(row["errors_json"], []),
+                "output_preview": row["output_preview"],
+            }
+            for row in rows
+        ]
+
+    def list_recent_events(
+        self,
+        *,
+        workflow_id: str | None = None,
+        project_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[WorkflowEvent]:
+        """List bounded recent workflow events sorted newest-first."""
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workflow_events
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR project_id = ?)
+                  AND (? IS NULL OR event_type = ?)
+                ORDER BY timestamp DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (
+                    workflow_id,
+                    workflow_id,
+                    project_id,
+                    project_id,
+                    event_type,
+                    event_type,
+                    safe_limit,
+                    safe_offset,
+                ),
+            ).fetchall()
+        return [
+            WorkflowEvent(
+                event_id=row["event_id"],
+                workflow_id=row["workflow_id"],
+                project_id=row["project_id"],
+                stage_id=row["stage_id"],
+                work_item_id=row["work_item_id"],
+                event_type=row["event_type"],
+                actor_type=row["actor_type"],
+                actor_id=row["actor_id"],
+                timestamp=_parse_dt(row["timestamp"]) or utc_now(),
+                safe_metadata=_json_loads_safe(row["safe_metadata_json"], {}),
+            )
+            for row in rows
+        ]
+
+    def list_artifacts_catalog(
+        self,
+        *,
+        project_id: str | None = None,
+        workflow_id: str | None = None,
+        stage_id: str | None = None,
+        agent_id: str | None = None,
+        artifact_type: str | None = None,
+        approval_status: str | None = None,
+        validation_status: str | None = None,
+        query: str | None = None,
+        latest_only: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """List bounded immutable artifact metadata rows without loading full blobs."""
+        safe_limit = max(1, min(int(limit), 300))
+        safe_offset = max(0, int(offset))
+        pattern = f"%{query.strip().lower()}%" if query and query.strip() else None
+        latest_clause = "AND av.version = a.latest_version" if latest_only else ""
+        where_sql = f"""
+            WHERE (? IS NULL OR av.project_id = ?)
+              AND (? IS NULL OR av.workflow_id = ?)
+              AND (? IS NULL OR av.stage_id = ?)
+              AND (? IS NULL OR av.producer_agent_id = ?)
+              AND (? IS NULL OR av.artifact_type = ?)
+              AND (? IS NULL OR av.approval_status = ?)
+              AND (? IS NULL OR av.validation_status = ?)
+              AND (? IS NULL OR LOWER(av.artifact_id) LIKE ? OR LOWER(av.artifact_type) LIKE ?
+                   OR LOWER(av.stage_id) LIKE ? OR LOWER(av.producer_agent_id) LIKE ?)
+              {latest_clause}
+        """
+        params: tuple[Any, ...] = (
+            project_id,
+            project_id,
+            workflow_id,
+            workflow_id,
+            stage_id,
+            stage_id,
+            agent_id,
+            agent_id,
+            artifact_type,
+            artifact_type,
+            approval_status,
+            approval_status,
+            validation_status,
+            validation_status,
+            pattern,
+            pattern,
+            pattern,
+            pattern,
+            pattern,
+        )
+        with self.read_connection() as conn:
+            cnt_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM artifact_versions av
+                JOIN artifacts a ON a.artifact_id = av.artifact_id
+                {where_sql}
+                """,  # noqa: S608
+                params,
+            ).fetchone()
+            rows = conn.execute(
+                f"""
+                SELECT av.artifact_id, av.version, av.project_id, av.workflow_id,
+                       av.stage_id, av.artifact_type, av.producer_agent_id,
+                       av.created_at, av.content_format, av.content_hash,
+                       av.validation_status, av.approval_status,
+                       av.supersedes_artifact_id, av.metadata_json,
+                       a.latest_version, LENGTH(av.content) AS content_bytes
+                FROM artifact_versions av
+                JOIN artifacts a ON a.artifact_id = av.artifact_id
+                {where_sql}
+                ORDER BY av.created_at DESC, av.version DESC
+                LIMIT ? OFFSET ?
+                """,  # noqa: S608
+                (*params, safe_limit, safe_offset),
+            ).fetchall()
+        total = int(cnt_row["cnt"]) if cnt_row is not None else 0
+        items = [
+            {
+                "artifact_id": row["artifact_id"],
+                "version": int(row["version"]),
+                "latest_version": int(row["latest_version"]),
+                "is_latest": int(row["version"]) == int(row["latest_version"]),
+                "project_id": row["project_id"],
+                "workflow_id": row["workflow_id"],
+                "stage_id": row["stage_id"],
+                "artifact_type": row["artifact_type"],
+                "producer_agent_id": row["producer_agent_id"],
+                "created_at": row["created_at"],
+                "content_format": row["content_format"],
+                "content_hash": row["content_hash"],
+                "content_bytes": int(row["content_bytes"] or 0),
+                "validation_status": row["validation_status"],
+                "approval_status": row["approval_status"],
+                "supersedes_artifact_id": row["supersedes_artifact_id"],
+                "metadata": _json_loads_safe(row["metadata_json"], {}),
+            }
+            for row in rows
+        ]
+        return items, total
+
+    def list_worker_heartbeats(
+        self,
+        *,
+        lease_id: str | None = None,
+        workflow_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query persisted worker heartbeats filtered optionally by lease or workflow."""
+        safe_limit = max(1, min(int(limit), 300))
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT wh.*
+                FROM worker_heartbeats wh
+                JOIN execution_leases el ON el.lease_id = wh.lease_id
+                WHERE (? IS NULL OR wh.lease_id = ?)
+                  AND (? IS NULL OR el.workflow_id = ?)
+                ORDER BY wh.recorded_at DESC
+                LIMIT ?
+                """,
+                (lease_id, lease_id, workflow_id, workflow_id, safe_limit),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "metadata": _json_loads_safe(r["metadata_json"], {}),
+            }
+            for r in rows
+        ]
 
     # ── Phase 8 Concurrency, Leases, Ownership, Worktrees & Merge ─────
 
@@ -1856,12 +2183,16 @@ class FactoryStore:
                 ),
             )
 
-    def list_parallel_batches(self, workflow_id: str) -> list[dict[str, Any]]:
-        """List wave batches for ``workflow_id`` in wave order."""
+    def list_parallel_batches(self, workflow_id: str | None = None) -> list[dict[str, Any]]:
+        """List wave batches optionally filtered by ``workflow_id`` in wave order."""
         with self.read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM parallel_batches WHERE workflow_id = ? ORDER BY wave_index ASC",
-                (workflow_id,),
+                """
+                SELECT * FROM parallel_batches
+                WHERE (? IS NULL OR workflow_id = ?)
+                ORDER BY wave_index ASC, started_at DESC
+                """,
+                (workflow_id, workflow_id),
             ).fetchall()
         return [
             {
@@ -2000,12 +2331,16 @@ class FactoryStore:
                 ),
             )
 
-    def list_integration_records(self, workflow_id: str) -> list[dict[str, Any]]:
-        """List ordered integration records for ``workflow_id``."""
+    def list_integration_records(self, workflow_id: str | None = None) -> list[dict[str, Any]]:
+        """List ordered integration records optionally filtered by ``workflow_id``."""
         with self.read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM integration_records WHERE workflow_id = ? ORDER BY merge_order ASC",
-                (workflow_id,),
+                """
+                SELECT * FROM integration_records
+                WHERE (? IS NULL OR workflow_id = ?)
+                ORDER BY merge_order ASC, created_at DESC
+                """,
+                (workflow_id, workflow_id),
             ).fetchall()
         return [
             {
@@ -2067,12 +2402,16 @@ class FactoryStore:
                 ),
             )
 
-    def list_conflict_reports(self, workflow_id: str) -> list[dict[str, Any]]:
-        """List conflict reports for ``workflow_id``."""
+    def list_conflict_reports(self, workflow_id: str | None = None) -> list[dict[str, Any]]:
+        """List conflict reports optionally filtered by ``workflow_id``."""
         with self.read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM conflict_reports WHERE workflow_id = ? ORDER BY created_at ASC",
-                (workflow_id,),
+                """
+                SELECT * FROM conflict_reports
+                WHERE (? IS NULL OR workflow_id = ?)
+                ORDER BY created_at ASC
+                """,
+                (workflow_id, workflow_id),
             ).fetchall()
         return [
             {

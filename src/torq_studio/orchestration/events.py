@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 from torq_code.agent.events import RunEventBroadcaster
@@ -9,6 +10,8 @@ from torq_code.ui.session_store import scrub_secrets
 from torq_studio.orchestration.models import WorkflowEvent
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torq_studio.persistence.factory_store import FactoryStore
 
 EVENT_WORKFLOW_CREATED = "workflow.created"
@@ -88,6 +91,17 @@ class WorkflowEventBus:
     ) -> None:
         self._store = store
         self._broadcaster = broadcaster or RunEventBroadcaster.get_instance()
+        self._listeners: list[Callable[[WorkflowEvent, str], None]] = []
+
+    def add_listener(self, callback: Callable[[WorkflowEvent, str], None]) -> None:
+        """Register a listener invoked with ``(event, message)`` on emit."""
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[WorkflowEvent, str], None]) -> None:
+        """Unregister a previously attached event listener."""
+        if callback in self._listeners:
+            self._listeners.remove(callback)
 
     def build_event(
         self,
@@ -161,6 +175,9 @@ class WorkflowEventBus:
         )
         self._store.record_event(event)
         self.publish_to_sse(event, message=message)
+        for listener in list(self._listeners):
+            with contextlib.suppress(Exception):
+                listener(event, message)
         return event
 
 

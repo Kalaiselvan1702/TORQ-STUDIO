@@ -475,6 +475,9 @@ def create_ui_app(
     settings: Optional[Settings] = None,
     session_db_path: Optional[Path] = None,
     projects_file: Optional[Path] = None,
+    studio_db_path: Optional[Path] = None,
+    studio_settings: Optional[Any] = None,
+    studio_orchestrator: Optional[Any] = None,
 ) -> FastAPI:
     """Factory creating the FastAPI Web Dashboard app."""
     @asynccontextmanager
@@ -526,6 +529,14 @@ def create_ui_app(
             OllamaRuntimeManager.get_instance().stop_background_process()
         except Exception:
             pass
+
+        # Cleanup Studio Workbench background workflow tasks & listeners
+        studio_svc = getattr(app.state, "studio_service", None)
+        if studio_svc is not None:
+            try:
+                studio_svc.shutdown()
+            except Exception:
+                pass
 
     app = FastAPI(title="TORQ STUDIO Dashboard", version="0.1.0", lifespan=lifespan)
     static_dir = Path(__file__).parent / "static"
@@ -2239,5 +2250,18 @@ def create_ui_app(
         except Exception as e:
             logger.warning("Could not launch IDE directly: %s", e)
             return {"status": "ok", "message": f"Workspace location: {ws_path}"}
+
+    try:
+        from torq_studio.ui.router import mount_studio_workbench
+
+        mount_studio_workbench(
+            app,
+            workspace_root=initial_ws_resolved,
+            studio_db_path=studio_db_path,
+            studio_settings=studio_settings,
+            orchestrator=studio_orchestrator,
+        )
+    except Exception as exc:
+        logger.warning("Studio Workbench mount skipped: %s", exc)
 
     return app

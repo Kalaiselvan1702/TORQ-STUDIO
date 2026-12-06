@@ -30,6 +30,7 @@
   <link rel="stylesheet" href="/static/vendor/tailwind.min.css">
   <link rel="stylesheet" href="/static/vendor/fa/css/all.min.css">
   <link rel="stylesheet" href="/static/vendor/github-dark.min.css">
+  <link rel="stylesheet" href="/studio-assets/workbench.css">
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/highlight.min.js"></script>
@@ -229,14 +230,17 @@
     }
   </style>
 </head>
-<body class="bg-canvas text-text-primary flex flex-col h-screen overflow-hidden font-sans antialiased selection:bg-slate-700/40 selection:text-white">
+<body class="wb-shell bg-canvas text-text-primary flex flex-col h-screen overflow-hidden font-sans antialiased selection:bg-slate-700/40 selection:text-white">
 
   <!-- Top Minimal Application Chrome (Exclusive TORQ STUDIO Brand) -->
-  <header class="h-11 bg-canvas border-b border-white/[0.05] px-3.5 flex items-center justify-between shrink-0 select-none text-xs text-text-muted z-30">
-    <!-- Left Area: Brandmark + Sidebar Toggle + Workspace Context -->
-    <div class="flex items-center space-x-3">
+  <header class="h-11 bg-canvas border-b border-white/[0.05] px-3.5 flex items-center justify-between shrink-0 select-none text-xs text-text-muted z-40">
+    <!-- Left Area: Mobile Rail Toggle + Brandmark + Sidebar Toggle + Workspace/Workflow Context -->
+    <div class="flex items-center space-x-2.5 min-w-0">
+      <button id="wb-mobile-rail-toggle" type="button" title="Toggle Navigation Menu" class="md:hidden text-text-muted hover:text-white p-1.5 rounded hover:bg-white/[0.04]">
+        <i class="fa-solid fa-bars text-xs"></i>
+      </button>
       <!-- Minimal Geometric TORQ Monogram -->
-      <div onclick="startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none" title="TORQ STUDIO Home">
+      <div onclick="window.TorqWorkbenchApp ? TorqWorkbenchApp.navigateTo('overview') : startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none shrink-0" title="TORQ STUDIO Factory Overview">
         <div class="w-6 h-6 rounded-md bg-gradient-to-br from-slate-900 to-slate-800 border border-white/10 flex items-center justify-center text-accent-steel shadow-sm">
           <svg width="16" height="16" viewBox="0 0 48 48" fill="none" aria-label="TORQ logo">
             <path d="M24 6L38 14V34L24 42L10 34V14L24 6Z" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round"/>
@@ -247,42 +251,57 @@
         <span class="font-semibold text-text-primary tracking-tight text-[13px]">
           TORQ <span class="text-accent-steel font-normal">STUDIO</span>
         </span>
-        <span class="text-[9px] text-text-muted font-mono px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]">v0.1.0</span>
+        <span class="hidden sm:inline text-[9px] text-text-muted font-mono px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]">v0.1.0</span>
       </div>
 
       <!-- Sidebar Toggle -->
-      <button id="sidebar-toggle-btn" onclick="toggleSidebar()" title="Toggle Sidebar (Ctrl+B)" class="hover:text-white transition p-1 text-text-muted rounded hover:bg-white/[0.04]">
+      <button id="sidebar-toggle-btn" onclick="if (window.TorqWorkbench && TorqWorkbench.state.route !== 'chat') { TorqWorkbench.toggleRail(); } else { toggleSidebar(); }" title="Toggle Navigation / Sidebar (Ctrl+B)" class="hidden md:inline-flex hover:text-white transition p-1 text-text-muted rounded hover:bg-white/[0.04]">
         <i class="fa-solid fa-table-columns text-[11px]"></i>
       </button>
 
       <!-- Active Project / Workspace Indicator -->
-      <button onclick="openWorkspaceModal()" title="Switch Active Project Workspace" class="flex items-center space-x-1.5 px-2 py-0.5 rounded bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11px] font-mono text-text-secondary hover:text-white transition">
+      <button onclick="openWorkspaceModal()" title="Switch Active Project Workspace" class="hidden sm:flex items-center space-x-1.5 px-2 py-0.5 rounded bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11px] font-mono text-text-secondary hover:text-white transition truncate max-w-[165px]">
         <i class="fa-regular fa-folder text-[10px] text-accent-steel"></i>
-        <span id="header-ws-name">test_workspace</span>
+        <span id="header-ws-name" class="truncate">workspace</span>
         <i class="fa-solid fa-chevron-down text-[8px] ml-0.5 text-text-muted"></i>
       </button>
+
+      <!-- Active Workflow Status Pill -->
+      <div id="wb-header-wf-pill" onclick="window.TorqWorkbenchApp && TorqWorkbenchApp.navigateTo('workflows')" title="Active SDLC Workflow" class="hidden lg:flex items-center gap-1.5 cursor-pointer px-2 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05]">
+        <span class="text-[11px] text-slate-500 font-mono">No Active Workflow</span>
+      </div>
     </div>
 
-    <!-- Middle Area: Quick Search Bar -->
+    <!-- Middle Area: Global Factory Search + Codebase Search -->
     <div class="flex items-center space-x-2">
-      <!-- Quick Codebase Search Trigger -->
-      <button onclick="openSearchModal()" title="Search Files & Code (⌘K / Ctrl+K)" class="hidden sm:flex items-center space-x-2 px-2.5 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] text-[11px] text-text-muted hover:text-text-primary transition font-sans">
+      <button id="wb-header-search-btn" type="button" title="Search Projects, Workflows, Agents, Artifacts (⌘K / Ctrl+K)" class="hidden sm:flex items-center space-x-2 px-2.5 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] text-[11px] text-text-muted hover:text-text-primary transition font-sans">
         <i class="fa-solid fa-magnifying-glass text-[10px]"></i>
-        <span>Search files & code...</span>
+        <span>Search factory...</span>
         <span class="text-[9px] font-mono bg-white/[0.05] px-1 py-0.2 rounded border border-white/10">⌘K</span>
       </button>
     </div>
 
-    <!-- Right Area: Working Memory + Cascade Status + Settings + Clear Chat -->
-    <div class="flex items-center space-x-2">
+    <!-- Right Area: Approvals Queue + SSE Stream + Working Memory + Cascade + Settings + Clear Chat -->
+    <div class="flex items-center space-x-1.5 shrink-0">
+      <button id="wb-header-approvals-btn" type="button" title="Pending Human Approvals" class="px-2 py-1 rounded-md bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.06] text-[11px] flex items-center gap-1.5 text-text-secondary hover:text-white">
+        <i class="fa-solid fa-shield-halved text-[10px] text-amber-400"></i>
+        <span class="hidden md:inline">Approvals</span>
+        <span id="wb-header-apr-count" class="px-1.5 py-0.2 rounded font-mono text-[10px] bg-white/10 text-slate-400">0</span>
+      </button>
+
+      <div title="Live Workflow Event Stream (SSE)" class="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded bg-white/[0.02] border border-white/[0.05] text-[10.5px] font-mono">
+        <span id="wb-header-sse-dot" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+        <span id="wb-header-sse-label">connecting</span>
+      </div>
+
       <!-- Working Memory Trigger Button -->
-      <button onclick="toggleMemoryDrawer()" title="View Agent Working Memory & Knowledge Base" class="px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white transition flex items-center space-x-1.5 border border-white/[0.06] text-[11px]">
+      <button onclick="toggleMemoryDrawer()" title="View Agent Working Memory & Knowledge Base" class="hidden md:flex px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white transition items-center space-x-1.5 border border-white/[0.06] text-[11px]">
         <i class="fa-solid fa-brain text-[10px] text-accent-steel"></i>
         <span>Working Memory</span>
       </button>
 
       <!-- Inference Cascade Dots -->
-      <div onclick="openModelPopover(event)" title="Inference Cascade: Gemini, Groq, Ollama" class="flex items-center space-x-1.5 cursor-pointer px-2 py-1 rounded hover:bg-white/[0.04] transition">
+      <div onclick="openModelPopover(event)" title="Inference Cascade: Gemini, Groq, Ollama" class="flex items-center space-x-1.5 cursor-pointer px-1.5 py-1 rounded hover:bg-white/[0.04] transition">
         <span id="gemini-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
         <span id="groq-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
         <span id="ollama-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
@@ -303,8 +322,11 @@
   <!-- Workspace Shell -->
   <div class="flex-1 flex overflow-hidden relative">
 
-    <!-- Left Collapsible Sidebar -->
-    <aside id="sidebar" class="w-64 bg-sidebar border-r border-white/[0.04] flex flex-col shrink-0 select-none transition-all duration-200 ease-in-out z-20">
+    <!-- Primary Factory Workbench Left Navigation Rail -->
+    <nav id="studio-nav-rail" aria-label="Primary Factory Navigation" class="wb-nav-rail"></nav>
+
+    <!-- Left Collapsible Sidebar (Agent Chat Quick Sessions & Legacy Workspace Tree) -->
+    <aside id="sidebar" class="hidden w-64 bg-sidebar border-r border-white/[0.04] flex flex-col shrink-0 select-none transition-all duration-200 ease-in-out z-20">
       
       <!-- New Conversation Action Pill + Session History -->
       <div class="p-3 pb-2 space-y-2">
@@ -394,8 +416,8 @@
       </div>
     </aside>
 
-    <!-- Main Workspace Canvas -->
-    <main id="main-content" class="flex-1 flex flex-col bg-canvas overflow-hidden relative transition-all duration-200 ease-in-out">
+    <!-- Main Workspace Canvas (Quick Agent Chat Mode) -->
+    <main id="main-content" class="hidden flex-1 flex flex-col bg-canvas overflow-hidden relative transition-all duration-200 ease-in-out">
 
       <!-- Conversation Scroll Stream -->
       <div id="chat-stream" class="flex-1 overflow-y-auto px-4 py-8 space-y-6 flex flex-col justify-between">
@@ -435,8 +457,8 @@
         <!-- In-Progress Processing Indicator (Cardless, Transparent Background Directly on Workspace Canvas) -->
         <div id="in-progress-card" class="hidden max-w-[1180px] mx-auto w-full py-4 flex flex-col items-center justify-center text-center select-none transition-all duration-300">
           
-          <!-- Canvas + Precision SVG Brandmark Container (192x192 working area, brandmark ~84px, circular white particle halo, zero boundary clipping) -->
-          <div class="relative w-48 h-48 flex items-center justify-center -my-2">
+          <!-- Canvas + Precision SVG Brandmark Container (192x192 working area, brandmark ~84px, circular white particle halo, unconstrained outer dispersion) -->
+          <div class="relative w-48 h-48 flex items-center justify-center -my-2 overflow-visible torq-no-square-mask">
             <!-- Subtle non-blurring glow behind solid vector brandmark -->
             <div id="torq-processing-glow" class="pointer-events-none absolute w-28 h-28 rounded-full opacity-40" style="background: radial-gradient(circle, rgba(56, 189, 248, 0.16) 0%, rgba(56, 189, 248, 0.04) 48%, transparent 72%);"></div>
             <canvas id="torq-processing-canvas" width="192" height="192" class="w-48 h-48 block relative z-10"></canvas>
@@ -572,6 +594,15 @@
       </div>
 
     </main>
+
+    <!-- Primary TORQ STUDIO Factory Workbench View Host -->
+    <section id="studio-workbench-root" class="wb-root" aria-label="TORQ STUDIO Factory Workbench">
+      <div id="studio-workbench-view" class="flex-1 min-h-0 flex flex-col"></div>
+      <footer class="wb-statusbar">
+        <span>TORQ STUDIO · Agentic Software Factory Workbench</span>
+        <span class="hidden sm:inline">Offline-safe · PathGuard &amp; Sandbox Enforced · Alt+1..9 Nav · ⌘K Search</span>
+      </footer>
+    </section>
 
   </div>
 
@@ -4956,5 +4987,13 @@
     })();
     updateSendButtonState();
   </script>
+  <script src="/studio-assets/api.js"></script>
+  <script src="/studio-assets/state.js"></script>
+  <script src="/studio-assets/events.js"></script>
+  <script src="/studio-assets/diff_viewer.js"></script>
+  <script src="/studio-assets/lineage_graph.js"></script>
+  <script src="/studio-assets/views_core.js"></script>
+  <script src="/studio-assets/views_factory.js"></script>
+  <script src="/studio-assets/workbench_app.js"></script>
 </body>
 </html>

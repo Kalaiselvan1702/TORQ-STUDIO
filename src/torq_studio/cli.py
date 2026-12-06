@@ -179,12 +179,33 @@ def ui(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host interface to bind"),
     port: int = typer.Option(8000, "--port", "-p", help="Port to listen on"),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace path"),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Automatically open browser"),
 ) -> None:
-    """Launch the TORQ STUDIO Web Dashboard."""
-    from torq_code.cli import ui as legacy_ui
+    """Launch the TORQ STUDIO Factory Workbench Web UI."""
+    import threading
+    import time
+    import webbrowser
 
-    legacy_ui(host=host, port=port, workspace=workspace, open_browser=open_browser)
+    import uvicorn
+
+    from torq_code.ui import create_ui_app
+
+    ws_path = str(Path(workspace).resolve())
+    resolved_db = Path(db_path).expanduser().resolve() if db_path else None
+    url = f"http://{host}:{port}"
+    fastapi_app = create_ui_app(
+        workspace_root=ws_path,
+        studio_db_path=resolved_db,
+    )
+    if open_browser:
+        def _open_later() -> None:
+            time.sleep(1.1)
+            webbrowser.open(url)
+
+        threading.Thread(target=_open_later, daemon=True).start()
+    console.print(f"[bold cyan]{__app_name__}[/] Factory Workbench running at [underline]{url}[/]")
+    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
 
 @app.command()
