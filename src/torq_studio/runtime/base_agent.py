@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
@@ -211,6 +212,12 @@ class BaseAgent(ABC):
         effective_budget = self.definition.execution_budget.clamp_to_global(self.settings)
         tracker = BudgetTracker(effective_budget)
         outcome: ExecutorOutcome | None = None
+        req_provider, req_model, _ = self.executor.resolve_routing(self.definition, invocation)
+        telemetry_sink: dict[str, Any] = {
+            "requested_provider": req_provider,
+            "requested_model": req_model,
+        }
+        timing_ms: dict[str, float] = {}
 
         input_artifacts = [
             item.source_ref
@@ -239,6 +246,31 @@ class BaseAgent(ABC):
         ) -> AgentExecutionResult:
             completed_at = _utc_now()
             duration_ms = max(0.0, (completed_at - started_at).total_seconds() * 1000.0)
+            timing_breakdown = {
+                **timing_ms,
+                "model_request_ms": float(
+                    outcome.model_request_ms
+                    if outcome is not None and outcome.model_request_ms
+                    else telemetry_sink.get("model_request_ms", 0.0)
+                ),
+                "tool_execution_ms": float(
+                    outcome.tool_execution_ms
+                    if outcome is not None and outcome.tool_execution_ms
+                    else telemetry_sink.get("tool_execution_ms", 0.0)
+                ),
+                "total_ms": round(duration_ms, 2),
+            }
+            failover_history = (
+                list(outcome.failover_history)
+                if outcome is not None and outcome.failover_history
+                else list(telemetry_sink.get("failover_history") or [])
+            )
+            timeout_stage = telemetry_sink.get("timeout_stage")
+            if timeout_stage is None and status == AgentStatus.TIMED_OUT:
+                timeout_stage = "gateway_request"
+            error_cat = telemetry_sink.get("error_category")
+            if error_cat is None and errors:
+                error_cat = errors[0].code
             return AgentExecutionResult(
                 execution_id=invocation.execution_id,
                 agent_id=self.definition.agent_id,
@@ -248,16 +280,36 @@ class BaseAgent(ABC):
                 started_at=started_at,
                 completed_at=completed_at,
                 duration_ms=duration_ms,
-                requested_provider=outcome.requested_provider if outcome else None,
-                requested_model=outcome.requested_model if outcome else None,
-                actual_provider=outcome.actual_provider if outcome else None,
-                actual_model=outcome.actual_model if outcome else None,
+                requested_provider=(
+                    outcome.requested_provider if outcome and outcome.requested_provider else telemetry_sink.get("requested_provider")
+                ),
+                requested_model=(
+                    outcome.requested_model if outcome and outcome.requested_model else telemetry_sink.get("requested_model")
+                ),
+                actual_provider=(
+                    outcome.actual_provider if outcome and outcome.actual_provider else telemetry_sink.get("actual_provider")
+                ),
+                actual_model=(
+                    outcome.actual_model if outcome and outcome.actual_model else telemetry_sink.get("actual_model")
+                ),
                 fallback_used=outcome.fallback_used if outcome else False,
                 fallback_reason=outcome.fallback_reason if outcome else None,
                 iterations_used=tracker.iterations_used,
                 tool_calls_used=tracker.tool_calls_used,
                 errors=errors or [],
                 validation_status=validation_status,
+                attempt_id=outcome.attempt_id if outcome and outcome.attempt_id else telemetry_sink.get("attempt_id"),
+                attempt_order=outcome.attempt_order if outcome else int(telemetry_sink.get("attempt_order") or 1),
+                prompt_tokens=outcome.prompt_tokens if outcome else telemetry_sink.get("prompt_tokens"),
+                completion_tokens=outcome.completion_tokens if outcome else telemetry_sink.get("completion_tokens"),
+                total_tokens=outcome.total_tokens if outcome else telemetry_sink.get("total_tokens"),
+                timeout_stage=timeout_stage,
+                error_category=error_cat,
+                http_status=outcome.http_status if outcome and outcome.http_status is not None else telemetry_sink.get("http_status"),
+                retry_count=outcome.retry_count if outcome else int(telemetry_sink.get("retry_count") or 0),
+                rate_limit=outcome.rate_limit if outcome and outcome.rate_limit else telemetry_sink.get("rate_limit"),
+                failover_history=failover_history,
+                timing_breakdown=timing_breakdown,
             )
 
         # 1. Verify identity & enabled status
@@ -303,7 +355,9 @@ class BaseAgent(ABC):
 
         try:
             # 3. Prepare bounded context & build messages
+            t_ctx = time.monotonic()
             context = self.prepare_context(invocation, tracker)
+            timing_ms["context_build_ms"] = round((time.monotonic() - t_ctx) * 1000.0, 2)
             ctx_msg = (
                 f"Prepared {len(context.items)} context items "
                 f"({context.total_chars} chars)"
@@ -331,9 +385,11 @@ class BaseAgent(ABC):
                 task_constraints=task_constraints,
                 cancellation_event=cancellation_event,
                 approved_tools=approved_tools,
+                telemetry_sink=telemetry_sink,
             )
 
             # 5. Validate structured output + up to one bounded schema repair
+            t_val = time.monotonic()
             self.emitter.emit(
                 invocation,
                 EVENT_OUTPUT_VALIDATION_STARTED,
@@ -367,6 +423,7 @@ class BaseAgent(ABC):
                     val_res.repair_feedback or "Return valid JSON matching the schema.",
                     tracker,
                     cancellation_event=cancellation_event,
+                    telemetry_sink=telemetry_sink,
                 )
                 val_res = self._validate_with_domain_checks(
                     invocation, outcome.raw_output, repaired=True
@@ -378,6 +435,7 @@ class BaseAgent(ABC):
                         message="Structured output repaired and validated",
                         data={"agent_version": self.definition.version},
                     )
+            timing_ms["validation_ms"] = round((time.monotonic() - t_val) * 1000.0, 2)
 
             if not val_res.valid:
                 self.emitter.emit(
@@ -449,6 +507,19 @@ class BaseAgent(ABC):
 
         except Exception as exc:
             status, detail = self.handle_error(exc)
+            if isinstance(exc, ProviderError):
+                if getattr(exc, "http_status", None) is not None:
+                    telemetry_sink["http_status"] = int(exc.http_status)  # type: ignore[arg-type]
+                if getattr(exc, "rate_limit", None):
+                    telemetry_sink["rate_limit"] = exc.rate_limit
+                attempts_err = getattr(exc, "_provider_attempts", None)
+                if isinstance(attempts_err, list) and attempts_err:
+                    telemetry_sink["failover_history"] = attempts_err
+                    telemetry_sink["attempt_id"] = attempts_err[-1].get("attempt_id")
+                    telemetry_sink["attempt_order"] = len(attempts_err)
+                    telemetry_sink["retry_count"] = max(0, len(attempts_err) - 1)
+                    telemetry_sink["actual_provider"] = attempts_err[-1].get("provider")
+                    telemetry_sink["actual_model"] = attempts_err[-1].get("model")
             terminal_evt = (
                 EVENT_EXECUTION_CANCELLED
                 if status == AgentStatus.CANCELLED
@@ -472,6 +543,10 @@ class BaseAgent(ABC):
                     "requested_model": result.requested_model,
                     "actual_provider": result.actual_provider,
                     "actual_model": result.actual_model,
+                    "timeout_stage": result.timeout_stage,
+                    "error_category": result.error_category,
+                    "http_status": result.http_status,
+                    "retry_count": result.retry_count,
                 },
                 provider=result.actual_provider,
                 model=result.actual_model,

@@ -77,6 +77,26 @@ class StudioAgentToggleRequest(BaseModel):
     enabled: bool
 
 
+class StudioProviderTestRequest(BaseModel):
+    """Optional parameters for non-secret provider readiness/connectivity probe."""
+
+    model: str | None = Field(default=None, max_length=120)
+    live: bool = True
+
+
+class StudioProviderSettingsRequest(BaseModel):
+    """Safe non-secret provider priority, model, timeout, and role override updates."""
+
+    model_provider_order: list[str] | None = Field(default=None, min_length=1, max_length=3)
+    groq_model: str | None = Field(default=None, max_length=120)
+    gemini_model: str | None = Field(default=None, max_length=120)
+    ollama_model: str | None = Field(default=None, max_length=120)
+    groq_request_timeout_seconds: int | None = Field(default=None, ge=5, le=1800)
+    gemini_request_timeout_seconds: int | None = Field(default=None, ge=5, le=1800)
+    ollama_request_timeout_seconds: int | None = Field(default=None, ge=5, le=1800)
+    role_model_overrides: dict[str, str] | None = None
+
+
 class StudioErrorResponse(BaseModel):
     """Safe, consistent JSON error envelope with zero raw tracebacks or secrets."""
 

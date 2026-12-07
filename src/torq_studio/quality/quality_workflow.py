@@ -1353,6 +1353,7 @@ def compose_full_sdlc_factory(
         quality_coordinator=quality_coord,
         composition_service=composition_service,
         concurrency_controller=concurrency_controller,
+        settings=resolved_settings,
     )
     concurrency_recovery = ConcurrencyRecoveryService(
         store=store,

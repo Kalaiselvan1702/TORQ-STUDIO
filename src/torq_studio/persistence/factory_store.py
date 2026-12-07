@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
 logger = get_studio_logger("persistence.factory_store")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -411,9 +411,25 @@ _MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
     ),
 )
 
+_MIGRATION_V3_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE agent_executions ADD COLUMN attempt_id TEXT",
+    "ALTER TABLE agent_executions ADD COLUMN attempt_order INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE agent_executions ADD COLUMN prompt_tokens INTEGER",
+    "ALTER TABLE agent_executions ADD COLUMN completion_tokens INTEGER",
+    "ALTER TABLE agent_executions ADD COLUMN total_tokens INTEGER",
+    "ALTER TABLE agent_executions ADD COLUMN timeout_stage TEXT",
+    "ALTER TABLE agent_executions ADD COLUMN error_category TEXT",
+    "ALTER TABLE agent_executions ADD COLUMN http_status INTEGER",
+    "ALTER TABLE agent_executions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE agent_executions ADD COLUMN rate_limit_json TEXT",
+    "ALTER TABLE agent_executions ADD COLUMN failover_history_json TEXT",
+    "ALTER TABLE agent_executions ADD COLUMN timing_breakdown_json TEXT",
+)
+
 MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
     (1, "Initial TORQ STUDIO factory workflow & artifact schema", _MIGRATION_V1_STATEMENTS),
     (2, "Phase 8 concurrency leases, ownership, worktrees & merge", _MIGRATION_V2_STATEMENTS),
+    (3, "Post-Phase-10 execution attempt, token & failure telemetry columns", _MIGRATION_V3_STATEMENTS),
 )
 
 
@@ -1311,6 +1327,18 @@ class FactoryStore:
         validation_status: str = "not_run",
         errors: list[dict[str, Any]] | None = None,
         output_preview: str | None = None,
+        attempt_id: str | None = None,
+        attempt_order: int = 1,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        total_tokens: int | None = None,
+        timeout_stage: str | None = None,
+        error_category: str | None = None,
+        http_status: int | None = None,
+        retry_count: int = 0,
+        rate_limit: dict[str, Any] | None = None,
+        failover_history: list[dict[str, Any]] | None = None,
+        timing_breakdown: dict[str, Any] | None = None,
     ) -> None:
         """Persist or update a durable agent execution record."""
         preview = str(scrub_secrets(output_preview))[:500] if output_preview else None
@@ -1322,24 +1350,39 @@ class FactoryStore:
                     status, started_at, completed_at, duration_ms,
                     requested_provider, requested_model, actual_provider, actual_model,
                     fallback_used, fallback_reason, iterations_used, tool_calls_used,
-                    validation_status, errors_json, output_preview
+                    validation_status, errors_json, output_preview,
+                    attempt_id, attempt_order, prompt_tokens, completion_tokens, total_tokens,
+                    timeout_stage, error_category, http_status, retry_count,
+                    rate_limit_json, failover_history_json, timing_breakdown_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(execution_id) DO UPDATE SET
                     status = excluded.status,
                     completed_at = excluded.completed_at,
                     duration_ms = excluded.duration_ms,
-                    requested_provider = excluded.requested_provider,
-                    requested_model = excluded.requested_model,
-                    actual_provider = excluded.actual_provider,
-                    actual_model = excluded.actual_model,
+                    requested_provider = COALESCE(excluded.requested_provider, agent_executions.requested_provider),
+                    requested_model = COALESCE(excluded.requested_model, agent_executions.requested_model),
+                    actual_provider = COALESCE(excluded.actual_provider, agent_executions.actual_provider),
+                    actual_model = COALESCE(excluded.actual_model, agent_executions.actual_model),
                     fallback_used = excluded.fallback_used,
                     fallback_reason = excluded.fallback_reason,
                     iterations_used = excluded.iterations_used,
                     tool_calls_used = excluded.tool_calls_used,
                     validation_status = excluded.validation_status,
                     errors_json = excluded.errors_json,
-                    output_preview = excluded.output_preview
+                    output_preview = excluded.output_preview,
+                    attempt_id = COALESCE(excluded.attempt_id, agent_executions.attempt_id),
+                    attempt_order = excluded.attempt_order,
+                    prompt_tokens = COALESCE(excluded.prompt_tokens, agent_executions.prompt_tokens),
+                    completion_tokens = COALESCE(excluded.completion_tokens, agent_executions.completion_tokens),
+                    total_tokens = COALESCE(excluded.total_tokens, agent_executions.total_tokens),
+                    timeout_stage = COALESCE(excluded.timeout_stage, agent_executions.timeout_stage),
+                    error_category = COALESCE(excluded.error_category, agent_executions.error_category),
+                    http_status = COALESCE(excluded.http_status, agent_executions.http_status),
+                    retry_count = excluded.retry_count,
+                    rate_limit_json = COALESCE(excluded.rate_limit_json, agent_executions.rate_limit_json),
+                    failover_history_json = COALESCE(excluded.failover_history_json, agent_executions.failover_history_json),
+                    timing_breakdown_json = COALESCE(excluded.timing_breakdown_json, agent_executions.timing_breakdown_json)
                 """,
                 (
                     execution_id,
@@ -1362,6 +1405,18 @@ class FactoryStore:
                     validation_status,
                     _json_dumps_safe(errors or []),
                     preview,
+                    attempt_id,
+                    attempt_order,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    timeout_stage,
+                    error_category,
+                    http_status,
+                    retry_count,
+                    _json_dumps_safe(rate_limit) if rate_limit is not None else None,
+                    _json_dumps_safe(failover_history or []),
+                    _json_dumps_safe(timing_breakdown or {}),
                 ),
             )
 
@@ -1387,13 +1442,29 @@ class FactoryStore:
                 "started_at": row["started_at"],
                 "completed_at": row["completed_at"],
                 "duration_ms": row["duration_ms"],
+                "requested_provider": row["requested_provider"],
+                "requested_model": row["requested_model"],
                 "actual_provider": row["actual_provider"],
                 "actual_model": row["actual_model"],
                 "fallback_used": bool(row["fallback_used"]),
+                "fallback_reason": row["fallback_reason"],
                 "iterations_used": int(row["iterations_used"]),
                 "tool_calls_used": int(row["tool_calls_used"]),
                 "validation_status": row["validation_status"],
                 "errors": _json_loads_safe(row["errors_json"], []),
+                "output_preview": row["output_preview"],
+                "attempt_id": row["attempt_id"] if "attempt_id" in row.keys() else None,
+                "attempt_order": int(row["attempt_order"]) if "attempt_order" in row.keys() and row["attempt_order"] is not None else 1,
+                "prompt_tokens": row["prompt_tokens"] if "prompt_tokens" in row.keys() else None,
+                "completion_tokens": row["completion_tokens"] if "completion_tokens" in row.keys() else None,
+                "total_tokens": row["total_tokens"] if "total_tokens" in row.keys() else None,
+                "timeout_stage": row["timeout_stage"] if "timeout_stage" in row.keys() else None,
+                "error_category": row["error_category"] if "error_category" in row.keys() else None,
+                "http_status": row["http_status"] if "http_status" in row.keys() else None,
+                "retry_count": int(row["retry_count"]) if "retry_count" in row.keys() and row["retry_count"] is not None else 0,
+                "rate_limit": _json_loads_safe(row["rate_limit_json"], None) if "rate_limit_json" in row.keys() else None,
+                "failover_history": _json_loads_safe(row["failover_history_json"], []) if "failover_history_json" in row.keys() else [],
+                "timing_breakdown": _json_loads_safe(row["timing_breakdown_json"], {}) if "timing_breakdown_json" in row.keys() else {},
             }
             for row in rows
         ]
@@ -1477,6 +1548,18 @@ class FactoryStore:
                 "validation_status": row["validation_status"],
                 "errors": _json_loads_safe(row["errors_json"], []),
                 "output_preview": row["output_preview"],
+                "attempt_id": row["attempt_id"] if "attempt_id" in row.keys() else None,
+                "attempt_order": int(row["attempt_order"]) if "attempt_order" in row.keys() and row["attempt_order"] is not None else 1,
+                "prompt_tokens": row["prompt_tokens"] if "prompt_tokens" in row.keys() else None,
+                "completion_tokens": row["completion_tokens"] if "completion_tokens" in row.keys() else None,
+                "total_tokens": row["total_tokens"] if "total_tokens" in row.keys() else None,
+                "timeout_stage": row["timeout_stage"] if "timeout_stage" in row.keys() else None,
+                "error_category": row["error_category"] if "error_category" in row.keys() else None,
+                "http_status": row["http_status"] if "http_status" in row.keys() else None,
+                "retry_count": int(row["retry_count"]) if "retry_count" in row.keys() and row["retry_count"] is not None else 0,
+                "rate_limit": _json_loads_safe(row["rate_limit_json"], None) if "rate_limit_json" in row.keys() else None,
+                "failover_history": _json_loads_safe(row["failover_history_json"], []) if "failover_history_json" in row.keys() else [],
+                "timing_breakdown": _json_loads_safe(row["timing_breakdown_json"], {}) if "timing_breakdown_json" in row.keys() else {},
             }
             for row in rows
         ]

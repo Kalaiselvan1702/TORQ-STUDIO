@@ -27,6 +27,8 @@ EVENT_STAGE_STARTED = "stage.started"
 EVENT_STAGE_COMPLETED = "stage.completed"
 EVENT_STAGE_FAILED = "stage.failed"
 EVENT_STAGE_BLOCKED = "stage.blocked"
+EVENT_STAGE_RETRY_REQUESTED = "stage.retry_requested"
+EVENT_STAGE_RETRIED = "stage.retried"
 
 EVENT_APPROVAL_CREATED = "approval.created"
 EVENT_APPROVAL_APPROVED = "approval.approved"

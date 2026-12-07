@@ -63,6 +63,9 @@ Role-Specific Rules:
    every FR-* maps to acceptance_criteria, assumptions, and open questions.
 8. If revision_feedback is present in the input, address every requested revision while
    preserving valid confirmed facts.
+9. Avoid unnecessary exploratory tool calls: when the project brief and context already
+   describe a greenfield project (or only mention placeholder files like README.md),
+   produce the complete structured RequirementsSpecification directly without calling tools.
 
 {_SHARED_OUTPUT_RULES}
 """

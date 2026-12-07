@@ -42,6 +42,19 @@ def extract_json_payload(raw_text: str) -> tuple[dict[str, Any] | None, str | No
             return parsed, None
         return None, f"Expected a JSON object, got {type(parsed).__name__}."
 
+    if brace_start != -1 and brace_end <= brace_start:
+        return (
+            None,
+            "Truncated JSON: model output opened a JSON object without a closing brace.",
+        )
+    if brace_start != -1:
+        open_braces = trimmed.count("{")
+        close_braces = trimmed.count("}")
+        if open_braces > close_braces:
+            return (
+                None,
+                "Truncated JSON: unbalanced braces suggest output was cut off mid-response.",
+            )
     return None, "Malformed JSON: could not parse a valid JSON object from model output."
 
 

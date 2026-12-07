@@ -174,9 +174,32 @@ class AgentScheduler:
         item.execution_id = execution_id
         self._store.save_work_item(item)
 
+        payload: dict[str, Any] = dict(item.input_payload)
+        payload.setdefault("work_item_id", item.work_item_id)
+        payload.setdefault("title", item.title)
+        payload.setdefault("description", item.description)
+        if item.target_files:
+            payload.setdefault("target_files", list(item.target_files))
+        if item.acceptance_criteria:
+            payload.setdefault("acceptance_criteria", list(item.acceptance_criteria))
+
+        invocation = AgentInvocation(
+            execution_id=execution_id,
+            agent_id=item.assigned_agent_id,
+            workspace_root=workspace_root,
+            project_id=project_id,
+            workflow_id=item.workflow_id,
+            task_id=item.work_item_id,
+            correlation_id=item.workflow_id,
+            input_payload=payload,
+            context_items=list(context_items),
+        )
+
+        req_provider, req_model, _ = agent.executor.resolve_routing(agent.definition, invocation)
+
         started_at = utc_now()
-        # Persist pre-dispatch execution record so crashes during external LLM calls
-        # are unambiguously detected as interrupted by RecoveryManager.
+        # Persist pre-dispatch execution record including requested provider/model so crashes or timeouts
+        # retain accurate routing telemetry and are cleanly detected by RecoveryManager.
         self._store.record_agent_execution(
             execution_id=execution_id,
             workflow_id=item.workflow_id,
@@ -185,6 +208,8 @@ class AgentScheduler:
             agent_id=item.assigned_agent_id,
             status="running",
             started_at=started_at,
+            requested_provider=req_provider,
+            requested_model=req_model,
         )
 
         input_artifacts = [
@@ -208,30 +233,11 @@ class AgentScheduler:
                 "execution_id": execution_id,
                 "agent_id": item.assigned_agent_id,
                 "agent_version": agent.definition.version,
+                "requested_provider": req_provider,
+                "requested_model": req_model,
                 "input_artifacts": input_artifacts,
             },
             message=f"Dispatched agent '{item.assigned_agent_id}' for '{item.title}'",
-        )
-
-        payload: dict[str, Any] = dict(item.input_payload)
-        payload.setdefault("work_item_id", item.work_item_id)
-        payload.setdefault("title", item.title)
-        payload.setdefault("description", item.description)
-        if item.target_files:
-            payload.setdefault("target_files", list(item.target_files))
-        if item.acceptance_criteria:
-            payload.setdefault("acceptance_criteria", list(item.acceptance_criteria))
-
-        invocation = AgentInvocation(
-            execution_id=execution_id,
-            agent_id=item.assigned_agent_id,
-            workspace_root=workspace_root,
-            project_id=project_id,
-            workflow_id=item.workflow_id,
-            task_id=item.work_item_id,
-            correlation_id=item.workflow_id,
-            input_payload=payload,
-            context_items=list(context_items),
         )
 
         result = await agent.execute(invocation, cancellation_event=cancellation_event)
@@ -246,8 +252,8 @@ class AgentScheduler:
             started_at=result.started_at,
             completed_at=result.completed_at,
             duration_ms=result.duration_ms,
-            requested_provider=result.requested_provider,
-            requested_model=result.requested_model,
+            requested_provider=result.requested_provider or req_provider,
+            requested_model=result.requested_model or req_model,
             actual_provider=result.actual_provider,
             actual_model=result.actual_model,
             fallback_used=result.fallback_used,
@@ -257,6 +263,18 @@ class AgentScheduler:
             validation_status=result.validation_status.value,
             errors=[e.model_dump(mode="json") for e in result.errors],
             output_preview=result.output,
+            attempt_id=result.attempt_id,
+            attempt_order=result.attempt_order,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            total_tokens=result.total_tokens,
+            timeout_stage=result.timeout_stage,
+            error_category=result.error_category,
+            http_status=result.http_status,
+            retry_count=result.retry_count,
+            rate_limit=result.rate_limit,
+            failover_history=result.failover_history,
+            timing_breakdown=result.timing_breakdown,
         )
 
         if result.status == AgentStatus.SUCCEEDED:

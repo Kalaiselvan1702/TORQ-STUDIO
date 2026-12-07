@@ -85,11 +85,17 @@ def classify_error(error: Exception) -> ClassifiedError:
         )
 
     if isinstance(error, ProviderResponseError):
+        if getattr(error, "is_retryable", True):
+            return ClassifiedError(
+                action=ErrorAction.RETRY,
+                error=error,
+                reason=f"Malformed response from {error.provider}: one repair retry",
+                max_retries=1,
+            )
         return ClassifiedError(
-            action=ErrorAction.RETRY,
+            action=ErrorAction.FAILOVER,
             error=error,
-            reason=f"Malformed response from {error.provider}: one repair retry",
-            max_retries=1,
+            reason=f"Non-retryable rejected request on {error.provider}: failover",
         )
 
     if isinstance(error, ProviderSafetyRefusalError):

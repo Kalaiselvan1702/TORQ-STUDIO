@@ -28,13 +28,13 @@ TORQ STUDIO coordinates **8 structured specialist agents** through a determinist
 | `src/torq_studio/runtime/` | `BaseAgent`, `AgentRegistry`, `AgentExecutor`, `ToolAuthorizer`, `ExecutionBudget`, `AgentContextBuilder`, `OutputValidator` |
 | `src/torq_studio/agents/` | Production specialist agents (`requirements_analyst`, `solution_architect`, `engineering_planner`, `developer_agent`, `code_reviewer`, `qa_test_engineer`, `debugger_agent`, `documentation_agent`) |
 | `src/torq_studio/orchestration/` | `FactoryOrchestrator`, `WorkflowEngine`, `WorkflowStateMachine`, `ApprovalManager`, `TaskDependencyResolver`, `RecoveryManager`, `WorkflowEventBus` |
-| `src/torq_studio/persistence/` | WAL SQLite `FactoryStore` (`~/.torq/studio.db`, Schema v2) & SHA-256 versioned `ArtifactStore` |
+| `src/torq_studio/persistence/` | WAL SQLite `FactoryStore` (`~/.torq/studio.db`, Schema v3) & SHA-256 versioned `ArtifactStore` |
 | `src/torq_studio/development/` | `WorkspacePolicy`, `PathGuard`, `WorkspaceReader`, `PatchValidator`, `ChangeManager`, `CommandPolicy`, `SandboxRunner`, `DeveloperExecutionManager`, `WorktreeManager`, `FileOwnershipManager`, `ConflictDetector`, `MergeCoordinator` |
 | `src/torq_studio/quality/` | `ReviewManager`, `QAManager`, `DebuggingManager`, `RemediationManager`, `DocumentationManager`, `QualityWorkflowCoordinator`, `FullSDLCFactory` composition |
 | `src/torq_studio/concurrency/` | `ConcurrencyController`, `ConcurrencyPolicy`, `ResourceManager`, `ExecutionLeaseManager`, `WorkerHeartbeatRunner`, `BoundedExecutionPool`, `DependencyAwareParallelScheduler`, `ConcurrencyRecoveryService` |
 | `src/torq_studio/workflows/` | `FullSDLCFactoryService`, `ArtifactLineageService`, failure classification, `full_sdlc_v1` workflow contracts |
 | `src/torq_studio/ui/` | `/api/studio/*` FastAPI router, `StudioWorkbenchService`, SSE `/api/studio/events/stream`, offline Factory Workbench HTML/CSS/JS assets (`/studio-assets/*`) |
-| `src/torq_code/` | Inherited `ModelGateway` (Gemini/Groq/Ollama), `ToolRegistry`, `DockerSandboxManager`, `WorkspaceSnapshotManager`, `local_api_security_middleware`, Ask/Plan/Agent chat UI, and `torq` compatibility CLI |
+| `src/torq_code/` | Inherited `ModelGateway` (Groq primary / Gemini secondary / Ollama local), `ToolRegistry`, `DockerSandboxManager`, `WorkspaceSnapshotManager`, `local_api_security_middleware`, Ask/Plan/Agent chat UI, and `torq` compatibility CLI |
 
 ---
 
@@ -81,6 +81,6 @@ Legacy single-agent CLI compatibility (`torq --help`, `torq run`, `torq ask`, `t
 - [Test & Verification Report](docs/submission/TEST_AND_VERIFICATION_REPORT.md)
 - [Demonstration Script](docs/submission/DEMONSTRATION_SCRIPT.md)
 - [Known Limitations](docs/submission/KNOWN_LIMITATIONS.md)
-- [Release Notes](RELEASE_NOTES.md) & [Phase 10 Hardening Report](docs/studio/PHASE_10_IMPLEMENTATION_REPORT.md)
+- [Release Notes](RELEASE_NOTES.md), [Phase 10 Hardening Report](docs/studio/PHASE_10_IMPLEMENTATION_REPORT.md) & [Provider & Execution Reliability Report](docs/studio/PROVIDER_AND_EXECUTION_RELIABILITY_REPORT.md)
 
 Historical Project 1 documentation is preserved under `docs/archive/project1/`.

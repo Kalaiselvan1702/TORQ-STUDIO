@@ -7,6 +7,8 @@ own hierarchy for precise error classification and failover decisions.
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class TorqError(Exception):
     """Base class for all TORQ CODE errors."""
@@ -31,11 +33,15 @@ class ProviderError(TorqError):
         is_retryable: bool = False,
         is_failover_eligible: bool = False,
         safe_detail: str | None = None,
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, safe_detail=safe_detail)
         self.provider = provider
         self.is_retryable = is_retryable
         self.is_failover_eligible = is_failover_eligible
+        self.http_status = http_status
+        self.rate_limit = dict(rate_limit) if rate_limit else {}
 
 
 class ProviderAuthError(ProviderError):
@@ -45,13 +51,22 @@ class ProviderAuthError(ProviderError):
     Not retryable: re-sending the same key won't help.
     """
 
-    def __init__(self, message: str, *, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             message,
             provider=provider,
             is_retryable=False,
             is_failover_eligible=True,
             safe_detail=f"{provider}: authentication failed (key invalid or missing)",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
 
 
@@ -67,13 +82,23 @@ class ProviderQuotaError(ProviderError):
         *,
         provider: str = "unknown",
         retry_after_seconds: float | None = None,
+        is_retryable: bool | None = None,
+        http_status: int | None = 429,
+        rate_limit: dict[str, Any] | None = None,
     ) -> None:
+        effective_retryable = (
+            is_retryable
+            if is_retryable is not None
+            else (retry_after_seconds is not None and retry_after_seconds <= 30.0)
+        )
         super().__init__(
             message,
             provider=provider,
-            is_retryable=retry_after_seconds is not None and retry_after_seconds <= 30.0,
+            is_retryable=effective_retryable,
             is_failover_eligible=True,
             safe_detail=f"{provider}: quota/rate limit reached",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
         self.retry_after_seconds = retry_after_seconds
 
@@ -84,42 +109,71 @@ class ProviderTransientError(ProviderError):
     Retryable with bounded backoff, then failover.
     """
 
-    def __init__(self, message: str, *, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             message,
             provider=provider,
             is_retryable=True,
             is_failover_eligible=True,
             safe_detail=f"{provider}: transient error",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
 
 
 class ProviderUnavailableError(ProviderError):
     """Provider unreachable, explicitly unconfigured, or circuit breaker open."""
 
-    def __init__(self, message: str, *, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             message,
             provider=provider,
             is_retryable=False,
             is_failover_eligible=True,
             safe_detail=f"{provider}: unavailable",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
 
 
 class ProviderResponseError(ProviderError):
-    """Provider returned a malformed or unparseable response.
+    """Provider returned a malformed response or rejected request format.
 
-    One bounded repair retry allowed, then failover.
+    One bounded repair retry allowed on malformed response; permanent payload
+    errors set ``is_retryable=False``.
     """
 
-    def __init__(self, message: str, *, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        is_retryable: bool = True,
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             message,
             provider=provider,
-            is_retryable=True,  # one repair retry
+            is_retryable=is_retryable,
             is_failover_eligible=True,
-            safe_detail=f"{provider}: malformed response",
+            safe_detail=f"{provider}: invalid or rejected response format",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
 
 
@@ -129,13 +183,22 @@ class ProviderSafetyRefusalError(ProviderError):
     NOT failover-eligible: do not hop providers to bypass safety filters.
     """
 
-    def __init__(self, message: str, *, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        http_status: int | None = None,
+        rate_limit: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             message,
             provider=provider,
             is_retryable=False,
             is_failover_eligible=False,
             safe_detail=f"{provider}: content safety refusal",
+            http_status=http_status,
+            rate_limit=rate_limit,
         )
 
 

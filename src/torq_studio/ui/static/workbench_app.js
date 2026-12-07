@@ -204,6 +204,9 @@
       refreshMonitor: loadExecutionMonitor,
       refreshTimeline: loadTimelineEvents,
       recoverWorkflows: recoverWorkflows,
+      retryStage: retryStage,
+      testProvider: testProvider,
+      setPrimaryProvider: setPrimaryProvider,
     };
 
     const VC = global.TorqViewsCore;
@@ -356,6 +359,20 @@
       await Promise.all([loadWorkflowDetail(workflowId), loadWorkflows(), loadOverview()]);
     } catch (err) {
       api.showToast('Action failed: ' + err.message, 'error');
+    }
+  }
+
+  async function retryStage(workflowId, stageId) {
+    const api = global.TorqAPI;
+    try {
+      await api.requestJson(
+        '/api/studio/workflows/' + encodeURIComponent(workflowId) + '/stages/' + encodeURIComponent(stageId) + '/retry',
+        { method: 'POST', body: { actor_id: 'user' } }
+      );
+      api.showToast('Retrying stage ' + stageId + '...', 'info');
+      await Promise.all([loadWorkflowDetail(workflowId), loadWorkflows(), loadOverview()]);
+    } catch (err) {
+      api.showToast('Retry failed: ' + err.message, 'error');
     }
   }
 
@@ -598,6 +615,43 @@
       await Promise.all([loadOverview(), loadExecutionMonitor()]);
     } catch (err) {
       global.TorqAPI.showToast('Recovery error: ' + err.message, 'error');
+    }
+  }
+
+  async function testProvider(providerName) {
+    const api = global.TorqAPI;
+    try {
+      api.showToast('Testing provider ' + providerName + '...', 'info');
+      const res = await api.requestJson('/api/studio/providers/' + encodeURIComponent(providerName) + '/test', {
+        method: 'POST',
+        body: { live: true },
+      });
+      const st = global.TorqWorkbench.state;
+      st.settingsData = Object.assign({}, st.settingsData || {}, { lastProviderTest: res });
+      api.showToast(
+        providerName + (res.ok ? ' reachable (' + (res.actual_model || res.model) + ')' : ' test failed: ' + (res.error || res.metadata_detail)),
+        res.ok ? 'info' : 'error'
+      );
+      renderCurrentView();
+    } catch (err) {
+      api.showToast('Provider test failed: ' + err.message, 'error');
+    }
+  }
+
+  async function setPrimaryProvider(primaryProvider) {
+    const api = global.TorqAPI;
+    const base = ['groq', 'gemini', 'ollama'];
+    const order = [primaryProvider].concat(base.filter(function (p) { return p !== primaryProvider; }));
+    try {
+      const data = await api.requestJson('/api/studio/settings/provider', {
+        method: 'POST',
+        body: { model_provider_order: order },
+      });
+      global.TorqWorkbench.state.settingsData = data;
+      api.showToast('Primary provider updated to ' + primaryProvider + '.', 'info');
+      renderCurrentView();
+    } catch (err) {
+      api.showToast('Provider update failed: ' + err.message, 'error');
     }
   }
 

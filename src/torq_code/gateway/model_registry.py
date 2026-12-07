@@ -154,7 +154,7 @@ CANONICAL_MODELS: list[ModelSpec] = [
         credential_env_var="GROQ_API_KEY",
         endpoint="https://api.groq.com/openai/v1",
         context_capacity=131072,
-        max_output_tokens=8192,
+        max_output_tokens=16384,
         modalities=["text"],
         supports_tools=True,
         supports_reasoning=True,
@@ -280,3 +280,67 @@ class ModelRegistry:
             return cls.get_model_by_key("ollama_qwen2_5_coder_7b")
 
         return None
+
+    @staticmethod
+    async def discover_groq_models(
+        settings: Any | None = None,
+        *,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Query Groq ``/openai/v1/models`` to verify live model availability without exposing keys."""
+        import httpx
+
+        from torq_code.config import Settings
+
+        cfg = settings or Settings()
+        keys: list[str] = []
+        raw_main = getattr(cfg, "groq_api_key", None)
+        if raw_main:
+            keys.append(str(raw_main.get_secret_value()) if hasattr(raw_main, "get_secret_value") else str(raw_main))
+        raw_qwen = getattr(cfg, "groq_qwen_api_key", None)
+        if raw_qwen:
+            qval = str(raw_qwen.get_secret_value()) if hasattr(raw_qwen, "get_secret_value") else str(raw_qwen)
+            if qval not in keys:
+                keys.append(qval)
+        if not keys:
+            return {"available": False, "reason": "No Groq API key configured", "models": []}
+
+        discovered: dict[str, dict[str, Any]] = {}
+        last_error: str | None = None
+        headers = {"Authorization": f"Bearer {keys[0]}"}
+        try:
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                resp = await client.get("https://api.groq.com/openai/v1/models", headers=headers)
+            if resp.status_code != 200:
+                return {
+                    "available": False,
+                    "http_status": resp.status_code,
+                    "reason": f"Groq /models returned HTTP {resp.status_code}",
+                    "models": [],
+                }
+            payload = resp.json()
+            for item in payload.get("data", []) or []:
+                model_id = str(item.get("id", "")).strip()
+                if not model_id:
+                    continue
+                discovered[model_id] = {
+                    "id": model_id,
+                    "owned_by": item.get("owned_by"),
+                    "context_window": item.get("context_window"),
+                    "max_completion_tokens": item.get("max_completion_tokens"),
+                    "active": item.get("active", True),
+                }
+        except Exception as exc:
+            last_error = str(exc)
+            return {"available": False, "reason": last_error, "models": []}
+
+        return {
+            "available": True,
+            "count": len(discovered),
+            "model_ids": sorted(discovered.keys()),
+            "models": list(discovered.values()),
+            "canonical_present": {
+                "openai/gpt-oss-120b": "openai/gpt-oss-120b" in discovered,
+                "qwen/qwen3.8-27b": "qwen/qwen3.8-27b" in discovered,
+            },
+        }

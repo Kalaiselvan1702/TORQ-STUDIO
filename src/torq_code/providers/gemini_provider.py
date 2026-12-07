@@ -208,6 +208,8 @@ class GeminiProvider(BaseProvider):
             config["temperature"] = request.temperature
         if request.max_tokens is not None:
             config["max_output_tokens"] = request.max_tokens
+        if getattr(request, "response_format_json", False) and not request.tools:
+            config["response_mime_type"] = "application/json"
 
         # Apply thinking level
         budget_map = {
@@ -268,10 +270,19 @@ class GeminiProvider(BaseProvider):
                         ])],
                     )
 
-            # Make the API call with timeout
+            # Make the API call with provider-specific timeout
+            req_timeout = float(
+                getattr(request, "timeout_seconds", None)
+                or (
+                    self._settings.get_provider_timeout("gemini")
+                    if hasattr(self._settings, "get_provider_timeout")
+                    else self._settings.model_request_timeout_seconds
+                )
+                or 180.0
+            )
             response = await asyncio.wait_for(
                 client.aio.models.generate_content(**kwargs),
-                timeout=self._settings.model_request_timeout_seconds,
+                timeout=req_timeout,
             )
 
             latency_ms = (time.monotonic() - start) * 1000

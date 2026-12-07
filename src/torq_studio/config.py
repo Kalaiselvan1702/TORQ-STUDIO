@@ -35,10 +35,17 @@ class StudioSettings(Settings):
     artifact_storage_relpath: str = Field(default=".torq/artifacts")
 
     # ── Factory Workflow & Agent Execution Bounds ──────────────────────
-    max_workflow_steps: int = Field(default=50, ge=1, le=500)
+    max_workflow_steps: int = Field(default=150, ge=1, le=1000)
     max_workflow_retries: int = Field(default=3, ge=0, le=20)
-    agent_execution_timeout_seconds: int = Field(default=300, ge=10, le=3600)
-    studio_max_agent_iterations: int = Field(default=15, ge=1, le=100)
+    workflow_stage_timeout_seconds: int = Field(default=1800, ge=30, le=14400)
+    agent_execution_timeout_seconds: int = Field(default=900, ge=10, le=7200)
+    studio_max_agent_iterations: int = Field(default=25, ge=1, le=200)
+    max_tool_calls_per_execution: int = Field(default=60, ge=1, le=500)
+    max_model_retry_attempts: int = Field(default=3, ge=0, le=10)
+    studio_schema_repair_attempts: int = Field(default=1, ge=0, le=3)
+    max_developer_correction_cycles: int = Field(default=2, ge=0, le=10)
+    max_applied_changesets_per_task: int = Field(default=3, ge=1, le=20)
+    role_model_overrides: dict[str, str] = Field(default_factory=dict)
     # Phase 8 Controlled Multi-Agent Parallelism bounds (hard dev ceiling = 4)
     concurrency_enabled: bool = Field(default=True)
     max_concurrent_developers: int = Field(default=2, ge=1, le=4)
@@ -199,6 +206,37 @@ class StudioSettings(Settings):
             target.mkdir(parents=True, exist_ok=True)
         return target
 
+    def resolve_provider_timeout(self, provider: ProviderName | str) -> float:
+        """Return bounded request timeout (seconds) for a provider."""
+        return self.get_provider_timeout(provider)
+
+    def resolve_role_model(self, agent_id: str) -> tuple[str, str]:
+        """Return ``(primary_provider, model_id)`` tailored for the given specialist role.
+
+        Always respects ``model_provider_order`` (Groq primary by default), uses
+        explicit ``role_model_overrides`` when supplied, and chooses coding-capable
+        Qwen only when ``GROQ_QWEN_API_KEY`` is configured.
+        """
+        order = (
+            list(self.model_provider_order)
+            if isinstance(self.model_provider_order, list)
+            else [ProviderName(p.strip().lower()) for p in str(self.model_provider_order).split(",") if p.strip()]
+        )
+        primary = order[0] if order else ProviderName.GROQ
+        override = (self.role_model_overrides or {}).get(agent_id)
+
+        if primary == ProviderName.GROQ:
+            if override:
+                if "qwen" in override.lower() and not self.groq_qwen_api_key:
+                    return ("groq", self.groq_model)
+                return ("groq", override)
+            if agent_id in {"developer_agent", "code_reviewer"} and self.groq_qwen_api_key:
+                return ("groq", self.groq_qwen_model)
+            return ("groq", self.groq_model)
+        if primary == ProviderName.GEMINI:
+            return ("gemini", override or self.gemini_model)
+        return ("ollama", override or self.ollama_model)
+
     def get_safe_studio_display(self) -> dict[str, object]:
         """Return safe display dictionary with all secrets masked."""
         display = self.get_safe_display()
@@ -210,8 +248,18 @@ class StudioSettings(Settings):
                 "artifact_storage_relpath": self.artifact_storage_relpath,
                 "max_workflow_steps": self.max_workflow_steps,
                 "max_workflow_retries": self.max_workflow_retries,
+                "workflow_stage_timeout_seconds": self.workflow_stage_timeout_seconds,
                 "agent_execution_timeout_seconds": self.agent_execution_timeout_seconds,
                 "studio_max_agent_iterations": self.studio_max_agent_iterations,
+                "max_tool_calls_per_execution": self.max_tool_calls_per_execution,
+                "max_model_retry_attempts": self.max_model_retry_attempts,
+                "studio_schema_repair_attempts": self.studio_schema_repair_attempts,
+                "max_developer_correction_cycles": self.max_developer_correction_cycles,
+                "max_applied_changesets_per_task": self.max_applied_changesets_per_task,
+                "groq_request_timeout_seconds": self.groq_request_timeout_seconds,
+                "gemini_request_timeout_seconds": self.gemini_request_timeout_seconds,
+                "ollama_request_timeout_seconds": self.ollama_request_timeout_seconds,
+                "role_model_overrides": dict(self.role_model_overrides),
                 "concurrency_enabled": self.concurrency_enabled,
                 "max_concurrent_developers": self.max_concurrent_developers,
                 "max_concurrent_agents": self.max_concurrent_agents,

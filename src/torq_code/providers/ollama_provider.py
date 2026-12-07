@@ -63,7 +63,11 @@ class OllamaProvider(BaseProvider):
         self._base_url = settings.ollama_base_url.rstrip("/")
         self._model_id = settings.ollama_model
         self._resolved_model_id: str | None = None
-        self._timeout = settings.model_request_timeout_seconds
+        self._timeout = float(
+            settings.get_provider_timeout("ollama")
+            if hasattr(settings, "get_provider_timeout")
+            else settings.model_request_timeout_seconds
+        )
         self._client: httpx.AsyncClient | None = None
 
     def sync_settings(self, settings: Settings) -> None:
@@ -77,7 +81,11 @@ class OllamaProvider(BaseProvider):
                 self._client = None
         self._settings = settings
         self._model_id = settings.ollama_model
-        self._timeout = settings.model_request_timeout_seconds
+        self._timeout = float(
+            settings.get_provider_timeout("ollama")
+            if hasattr(settings, "get_provider_timeout")
+            else settings.model_request_timeout_seconds
+        )
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or lazily create a persistent, pooled HTTP client for local Ollama."""
@@ -231,9 +239,11 @@ class OllamaProvider(BaseProvider):
             if request.temperature is not None:
                 payload["options"] = {"temperature": request.temperature}
 
+            req_timeout = float(getattr(request, "timeout_seconds", None) or self._timeout or 300.0)
             response = await client.post(
                 f"{self._base_url}/api/chat",
                 json=payload,
+                timeout=req_timeout,
             )
             response.raise_for_status()
             data = response.json()

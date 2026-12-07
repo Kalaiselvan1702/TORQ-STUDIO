@@ -74,11 +74,13 @@ async def test_gateway_cloud_consent_denial_skips_to_offline(base_request):
 
 @pytest.mark.asyncio
 async def test_gateway_failover_gemini_to_groq(base_request):
-    """When Gemini returns 429 quota exhausted, gateway fails over to Groq."""
+    """When Gemini-first cascade returns 429 quota exhausted, gateway fails over to Groq."""
     settings = Settings(
+        _env_file=None,
         gemini_api_key="gem-key",
         groq_api_key="groq-key",
         allow_cloud_inference=True,
+        model_provider_order=[ProviderName.GEMINI, ProviderName.GROQ, ProviderName.OLLAMA],
     )
     gateway = ModelGateway(settings)
 
@@ -104,12 +106,45 @@ async def test_gateway_failover_gemini_to_groq(base_request):
 
 
 @pytest.mark.asyncio
+async def test_gateway_default_groq_to_gemini_failover(base_request):
+    """With default Groq-first cascade, Groq quota exhaustion fails over to Gemini cleanly."""
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="groq-key",
+        gemini_api_key="gem-key",
+        allow_cloud_inference=True,
+    )
+    gateway = ModelGateway(settings)
+    gateway._providers[ProviderName.GROQ].complete = AsyncMock(
+        side_effect=ProviderQuotaError("Daily TPD exhausted", provider="groq")
+    )
+    gateway._providers[ProviderName.GEMINI].complete = AsyncMock(
+        return_value=InferenceResponse(
+            provider="gemini",
+            model="gemini-3.8-flash",
+            kind=ResponseKind.FINAL,
+            text="Gemini fallback response",
+        )
+    )
+    resp = await gateway.complete(base_request)
+    assert resp.provider == "gemini"
+    assert resp.fallback_used is True
+    assert resp.requested_provider == "groq"
+    assert gateway.active_provider == ProviderName.GEMINI
+    assert len(gateway.switch_events) == 1
+    assert gateway.switch_events[0]["from"] == "groq"
+    assert gateway.switch_events[0]["to"] == "gemini"
+
+
+@pytest.mark.asyncio
 async def test_gateway_stickiness_after_failover(base_request):
     """After failover to Groq, subsequent requests stick to Groq first."""
     settings = Settings(
+        _env_file=None,
         gemini_api_key="gem-key",
         groq_api_key="groq-key",
         allow_cloud_inference=True,
+        model_provider_order=[ProviderName.GEMINI, ProviderName.GROQ, ProviderName.OLLAMA],
     )
     gateway = ModelGateway(settings)
 

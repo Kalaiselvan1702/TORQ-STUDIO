@@ -209,6 +209,11 @@ class AgentDefinition(BaseModel):
 
     def to_safe_metadata(self) -> dict[str, Any]:
         """Return safe, JSON-serializable metadata for registry/UI inspection."""
+        caps = [cat.value for cat in self.permission_profile.allowed_categories]
+        access_mode = "Read-only" if self.permission_profile.read_only else "Scoped read/write"
+        summary = f"{access_mode} ({self.permission_profile.profile_name})"
+        if caps:
+            summary += f" · {', '.join(caps)}"
         return {
             "agent_id": self.agent_id,
             "name": self.name,
@@ -216,12 +221,11 @@ class AgentDefinition(BaseModel):
             "role": self.role,
             "version": self.version,
             "enabled": self.enabled,
+            "permission_summary": summary,
             "permission_profile": {
                 "profile_name": self.permission_profile.profile_name,
                 "read_only": self.permission_profile.read_only,
-                "allowed_categories": [
-                    cat.value for cat in self.permission_profile.allowed_categories
-                ],
+                "allowed_categories": caps,
                 "allowed_tools": list(self.permission_profile.allowed_tools),
                 "denied_tools": list(self.permission_profile.denied_tools),
                 "allow_validation_tools": self.permission_profile.allow_validation_tools,
@@ -300,6 +304,18 @@ class AgentExecutionResult(BaseModel):
     tool_calls_used: int = Field(default=0, ge=0)
     errors: list[AgentErrorDetail] = Field(default_factory=list)
     validation_status: ValidationStatus = ValidationStatus.NOT_RUN
+    attempt_id: str | None = None
+    attempt_order: int = Field(default=1, ge=1)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    timeout_stage: str | None = None
+    error_category: str | None = None
+    http_status: int | None = None
+    retry_count: int = Field(default=0, ge=0)
+    rate_limit: dict[str, Any] | None = None
+    failover_history: list[dict[str, Any]] = Field(default_factory=list)
+    timing_breakdown: dict[str, float] = Field(default_factory=dict)
 
 
 __all__ = [

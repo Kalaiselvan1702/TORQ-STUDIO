@@ -11,7 +11,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from torq_code.config import ProviderName
 from torq_code.execution.docker_manager import DockerHealthManager
+from torq_code.gateway import ConversationMessage, InferenceRequest, MessageRole
+from torq_code.gateway.model_gateway import ModelGateway
+from torq_code.gateway.model_registry import ModelRegistry
+from torq_code.providers.ollama_runtime import OllamaRuntimeManager
 from torq_code.ui.session_store import scrub_secrets
 from torq_code.workspace import is_excluded_dir, is_symlink_or_junction, validate_safe_identifier
 from torq_studio import __version__
@@ -53,6 +58,7 @@ if TYPE_CHECKING:
     from torq_studio.ui.schemas import (
         StudioApprovalDecisionRequest,
         StudioCreateProjectWorkflowRequest,
+        StudioProviderSettingsRequest,
         StudioWorkflowActionRequest,
     )
 
@@ -622,7 +628,13 @@ class StudioWorkbenchService:
             "artifacts": artifacts,
             "final_delivery_report": delivery.model_dump(mode="json") if delivery else None,
             "is_task_active": is_bg_running,
-            "permitted_actions": self._compute_permitted_actions(run),
+            "permitted_actions": {
+                **self._compute_permitted_actions(run),
+                "retry_failed_stage": any(
+                    st.get("status") == "failed" for st in enriched_stages
+                )
+                and not any(a.status == ApprovalStatus.REJECTED for a in approvals),
+            },
         }
 
     @staticmethod
@@ -755,6 +767,41 @@ class StudioWorkbenchService:
             }
         return self.launch_workflow_background(workflow_id, action="resume", actor_id=req.actor_id)
 
+    async def retry_stage(
+        self,
+        workflow_id: str,
+        stage_id: str,
+        req: StudioWorkflowActionRequest,
+    ) -> dict[str, Any]:
+        """Reset a failed stage cleanly and resume execution while preserving audit history."""
+        run = self.store.get_workflow_run(workflow_id)
+        if run is None:
+            raise WorkflowError(
+                f"Workflow '{workflow_id}' not found.",
+                workflow_id=workflow_id,
+                safe_detail="workflow not found",
+            )
+        if req.wait:
+            updated = await self.factory.retry_failed_stage(
+                workflow_id,
+                stage_id,
+                actor_id=req.actor_id,
+                reason=req.reason,
+                resume=True,
+            )
+            return {
+                "workflow": updated.model_dump(mode="json"),
+                "detail": self.get_workflow_detail(workflow_id),
+            }
+        self.orchestrator.retry_failed_stage(
+            workflow_id,
+            stage_id,
+            actor_type="user",
+            actor_id=req.actor_id,
+            reason=req.reason,
+        )
+        return self.launch_workflow_background(workflow_id, action="resume", actor_id=req.actor_id)
+
     def pause_workflow(
         self, workflow_id: str, req: StudioWorkflowActionRequest
     ) -> dict[str, Any]:
@@ -843,6 +890,25 @@ class StudioWorkbenchService:
 
     # ── Agents ───────────────────────────────────────────────────────
 
+    def _resolve_agent_routing_preview(self, defn: Any) -> tuple[str, str, list[str]]:
+        configured = [p.value for p in self.settings.get_configured_providers()]
+        first_order = self.settings.model_provider_order[0]
+        default_prim = (
+            first_order.value if isinstance(first_order, ProviderName) else str(first_order)
+        )
+        primary_prov = configured[0] if configured else default_prim
+        eff_provider = defn.model_preferences.preferred_provider or primary_prov
+        eff_model = defn.model_preferences.preferred_model or (
+            self.settings.resolve_role_model(defn.agent_id)[1]
+            if eff_provider == "groq"
+            else (
+                self.settings.gemini_model
+                if eff_provider == "gemini"
+                else self.settings.ollama_model
+            )
+        )
+        return eff_provider, eff_model, configured
+
     def list_agents(self) -> dict[str, Any]:
         """Expose registered specialists with real telemetry (never secrets or prompts)."""
         defs = self.registry.list_definitions()
@@ -861,6 +927,7 @@ class StudioWorkbenchService:
         agents_out: list[dict[str, Any]] = []
         for d in defs:
             safe = d.to_safe_metadata()
+            eff_provider, eff_model, configured = self._resolve_agent_routing_preview(d)
             hist = execs_by_agent.get(d.agent_id, [])
             running_hist = [h for h in hist if h.get("status") == "running"]
             is_active = bool(running_hist or d.agent_id in running_wi_agents)
@@ -868,6 +935,9 @@ class StudioWorkbenchService:
             agents_out.append(
                 {
                     **safe,
+                    "effective_provider": eff_provider,
+                    "effective_model": eff_model,
+                    "configured_providers": configured,
                     "current_state": (
                         "executing"
                         if is_active
@@ -886,8 +956,12 @@ class StudioWorkbenchService:
         hist = self.store.list_agent_executions(agent_id=agent_id, limit=50, offset=0)
         artifacts, _ = self.store.list_artifacts_catalog(agent_id=agent_id, limit=50, offset=0)
         running_hist = [h for h in hist if h.get("status") == "running"]
+        eff_provider, eff_model, configured = self._resolve_agent_routing_preview(defn)
         return {
             **defn.to_safe_metadata(),
+            "effective_provider": eff_provider,
+            "effective_model": eff_model,
+            "configured_providers": configured,
             "current_state": (
                 "executing"
                 if running_hist
@@ -1695,17 +1769,219 @@ class StudioWorkbenchService:
 
     # ── Safe Configuration Display ───────────────────────────────────
 
+    def _resolve_gateway(self) -> ModelGateway:
+        for defn in self.registry.list_definitions():
+            agent = self.registry.get_agent(defn.agent_id)
+            gw = getattr(getattr(agent, "executor", None), "_gateway", None)
+            if isinstance(gw, ModelGateway):
+                return gw
+        return ModelGateway(self.settings)
+
+    def _build_provider_matrix(self) -> list[dict[str, Any]]:
+        order = [
+            p.value if isinstance(p, ProviderName) else str(p)
+            for p in self.settings.model_provider_order
+        ]
+        configured_list = [p.value for p in self.settings.get_configured_providers()]
+        primary = configured_list[0] if configured_list else (order[0] if order else "groq")
+        ollama_reachable = OllamaRuntimeManager.get_instance().is_server_reachable_sync()
+        rows: list[dict[str, Any]] = []
+        for idx, pname in enumerate(order):
+            penum = ProviderName(pname)
+            is_cfg = self.settings.is_provider_configured(penum)
+            if pname == "groq":
+                model = self.settings.groq_model
+                qwen_cfg = bool(self.settings.groq_qwen_api_key)
+                cred_summary = (
+                    "GROQ_API_KEY configured"
+                    + (" + GROQ_QWEN_API_KEY configured" if qwen_cfg else "")
+                    if is_cfg
+                    else "GROQ_API_KEY not configured"
+                )
+            elif pname == "gemini":
+                model = self.settings.gemini_model
+                cred_summary = "GEMINI_API_KEY configured" if is_cfg else "GEMINI_API_KEY not configured"
+            else:
+                model = self.settings.ollama_model
+                cred_summary = (
+                    f"Local endpoint reachable ({self.settings.ollama_base_url})"
+                    if ollama_reachable
+                    else f"Local endpoint offline ({self.settings.ollama_base_url})"
+                )
+            rows.append({
+                "provider": pname,
+                "priority_rank": idx + 1,
+                "is_primary": pname == primary,
+                "configured": is_cfg,
+                "active_model": model,
+                "timeout_seconds": self.settings.get_provider_timeout(pname),
+                "credential_status": cred_summary,
+                "cloud": pname != "ollama",
+                "cloud_consent_enabled": (
+                    bool(self.settings.allow_cloud_inference) if pname != "ollama" else True
+                ),
+            })
+        return rows
+
     async def get_safe_settings(self) -> dict[str, Any]:
-        """Return safe non-secret TORQ STUDIO runtime settings + Docker + Ollama probes."""
+        """Return safe non-secret TORQ STUDIO runtime settings + provider matrix + Docker."""
         safe = self.settings.get_safe_studio_display()
         docker_health = await DockerHealthManager.get_instance().check_health()
+        providers = self._build_provider_matrix()
         return {
             "studio_version": __version__,
             "workspace_root": str(self.workspace_root),
             "settings": scrub_secrets(safe),
+            "providers": providers,
             "docker": docker_health,
             "allow_studio_repo_root": self.allow_studio_repo_root,
         }
+
+    async def test_provider(
+        self,
+        provider_name: str,
+        *,
+        model: str | None = None,
+        live: bool = True,
+    ) -> dict[str, Any]:
+        """Verify provider configuration, model discovery, and optional tiny live smoke probe."""
+        cleaned = provider_name.strip().lower()
+        try:
+            penum = ProviderName(cleaned)
+        except ValueError as exc:
+            raise WorkflowError(
+                f"Unknown provider '{provider_name}'. Expected groq, gemini, or ollama.",
+                safe_detail="invalid provider",
+            ) from exc
+
+        gateway = self._resolve_gateway()
+        provider = gateway.get_provider(penum)
+        if provider is None:
+            return {
+                "provider": cleaned,
+                "configured": False,
+                "status": "unavailable",
+                "message": f"Provider '{cleaned}' is not initialized in ModelGateway.",
+            }
+
+        configured = (
+            provider.is_configured_for_model(model)
+            if (penum == ProviderName.GROQ and model and hasattr(provider, "is_configured_for_model"))
+            else provider.is_configured()
+        )
+        discovery: dict[str, Any] | None = None
+        if penum == ProviderName.GROQ and configured:
+            discovery = await ModelRegistry.discover_groq_models(self.settings)
+
+        probe_state = "not_configured"
+        probe_detail = "Credentials missing"
+        if penum == ProviderName.GROQ and hasattr(provider, "probe_status"):
+            probe_state, probe_detail = await provider.probe_status(model, force=True)
+        elif hasattr(provider, "probe_status"):
+            probe_state, probe_detail = await provider.probe_status(force=True)
+        else:
+            health = await provider.health_check()
+            probe_state = health.value
+            probe_detail = f"health={health.value}"
+
+        result: dict[str, Any] = {
+            "provider": cleaned,
+            "model": model or provider.model_id,
+            "configured": configured,
+            "metadata_status": probe_state,
+            "metadata_detail": str(scrub_secrets(probe_detail)),
+            "discovery": discovery,
+            "live_tested": False,
+            "ok": configured and probe_state == "reachable",
+        }
+        if not live or not configured:
+            return result
+
+        if penum != ProviderName.OLLAMA and not self.settings.allow_cloud_inference:
+            result["live_skipped_reason"] = "ALLOW_CLOUD_INFERENCE=false"
+            return result
+
+        req = InferenceRequest(
+            messages=[
+                ConversationMessage(
+                    role=MessageRole.USER,
+                    content='Respond with exact JSON: {"ok": true}',
+                )
+            ],
+            provider=cleaned,
+            model=model or provider.model_id,
+            max_tokens=32,
+            temperature=0.0,
+            timeout_seconds=min(float(self.settings.get_provider_timeout(cleaned)), 30.0),
+            response_format_json=cleaned != "ollama",
+            strict_provider=True,
+            allow_cloud_inference=self.settings.allow_cloud_inference,
+            allow_cloud_code_context=self.settings.allow_cloud_code_context,
+        )
+        try:
+            resp = await gateway.complete(req)
+            result.update({
+                "live_tested": True,
+                "ok": True,
+                "actual_provider": resp.provider,
+                "actual_model": resp.model,
+                "latency_ms": round(resp.latency_ms or 0.0, 2),
+                "tokens": resp.usage.model_dump(mode="json") if resp.usage else None,
+                "rate_limit": resp.rate_limit,
+                "http_status": (resp.rate_limit or {}).get("http_status", 200),
+            })
+        except Exception as exc:
+            result.update({
+                "live_tested": True,
+                "ok": False,
+                "error": str(scrub_secrets(str(exc))),
+                "http_status": getattr(exc, "http_status", None),
+                "rate_limit": getattr(exc, "rate_limit", None),
+            })
+        return result
+
+    async def update_provider_settings(
+        self, req: StudioProviderSettingsRequest
+    ) -> dict[str, Any]:
+        """Update non-secret runtime provider order, active models, and timeout limits cleanly."""
+        if req.model_provider_order is not None:
+            parsed_order: list[ProviderName] = []
+            for p_str in req.model_provider_order:
+                try:
+                    pe = ProviderName(p_str.strip().lower())
+                except ValueError as exc:
+                    raise WorkflowError(
+                        f"Unsupported provider '{p_str}'.",
+                        safe_detail="invalid provider",
+                    ) from exc
+                if pe not in parsed_order:
+                    parsed_order.append(pe)
+            if not parsed_order:
+                raise WorkflowError("Provider order must not be empty.", safe_detail="empty order")
+            self.settings.model_provider_order = parsed_order
+
+        if req.groq_model is not None:
+            self.settings.groq_model = req.groq_model.strip()
+        if req.gemini_model is not None:
+            self.settings.gemini_model = req.gemini_model.strip()
+        if req.ollama_model is not None:
+            self.settings.ollama_model = req.ollama_model.strip()
+        if req.groq_request_timeout_seconds is not None:
+            self.settings.groq_request_timeout_seconds = req.groq_request_timeout_seconds
+        if req.gemini_request_timeout_seconds is not None:
+            self.settings.gemini_request_timeout_seconds = req.gemini_request_timeout_seconds
+        if req.ollama_request_timeout_seconds is not None:
+            self.settings.ollama_request_timeout_seconds = req.ollama_request_timeout_seconds
+        if req.role_model_overrides is not None:
+            self.settings.role_model_overrides = {
+                str(k).strip(): str(v).strip()
+                for k, v in req.role_model_overrides.items()
+                if str(k).strip() and str(v).strip()
+            }
+
+        # Synchronize live gateway & provider adapters with updated non-secret settings
+        self._resolve_gateway().sync_settings(self.settings)
+        return await self.get_safe_settings()
 
 
 __all__ = ["StudioWorkbenchService"]

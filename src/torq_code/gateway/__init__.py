@@ -59,6 +59,10 @@ class InferenceRequest(BaseModel):
     allow_cloud_code_context: bool | None = None  # Immutable per-request cloud code-context consent
     contains_code_context: bool = False  # True when messages include workspace source snippets/files
     run_id: str | None = None  # Run identifier for concurrency-isolated stickiness
+    timeout_seconds: float | None = None  # Effective per-provider timeout override
+    response_format_json: bool = False  # Prefer JSON object mode when supported and tools unused
+    strict_provider: bool = False  # True forbids silent failover when caller locks single provider
+    telemetry_hook: Any | None = Field(default=None, exclude=True)  # Internal attempt recorder
 
 
 # ── Response Contracts ─────────────────────────────────────────────
@@ -110,6 +114,9 @@ class InferenceResponse(BaseModel):
     requested_model: str | None = None
     fallback_used: bool = False
     fallback_reason: str | None = None
+    attempt_id: str | None = None
+    provider_attempts: list[dict[str, Any]] = Field(default_factory=list)
+    rate_limit: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def has_tool_calls(self) -> bool:

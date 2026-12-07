@@ -63,16 +63,19 @@ class Settings(BaseSettings):
 
     # ── Provider Routing ───────────────────────────────────────────
     model_provider_order: list[ProviderName] | str = Field(
-        default=[ProviderName.GEMINI, ProviderName.GROQ, ProviderName.OLLAMA]
+        default=[ProviderName.GROQ, ProviderName.GEMINI, ProviderName.OLLAMA]
     )
     allow_paid_providers: bool = False
     allow_cloud_inference: bool = False
     allow_cloud_code_context: bool = False
 
-    # ── Agent Limits ───────────────────────────────────────────────
+    # ── Agent Limits & Provider Timeouts ───────────────────────────
     max_agent_iterations: int = Field(default=10, ge=1, le=100)
     max_repair_attempts: int = Field(default=3, ge=0, le=20)
-    model_request_timeout_seconds: int = Field(default=90, ge=5, le=600)
+    model_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    groq_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    gemini_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    ollama_request_timeout_seconds: int = Field(default=300, ge=5, le=1800)
     tool_timeout_seconds: int = Field(default=60, ge=5, le=300)
 
     # ── Tool Result Limits ─────────────────────────────────────────
@@ -143,6 +146,17 @@ class Settings(BaseSettings):
         """Return providers in order, filtered to those with valid configuration."""
         order = self.model_provider_order if isinstance(self.model_provider_order, list) else [self.model_provider_order]
         return [p for p in order if self.is_provider_configured(p)]
+
+    def get_provider_timeout(self, provider: ProviderName | str) -> float:
+        """Return configured HTTP/request timeout in seconds for the given provider."""
+        name = provider.value if isinstance(provider, ProviderName) else str(provider).strip().lower()
+        if name == ProviderName.GROQ.value:
+            return float(self.groq_request_timeout_seconds)
+        if name == ProviderName.GEMINI.value:
+            return float(self.gemini_request_timeout_seconds)
+        if name == ProviderName.OLLAMA.value:
+            return float(self.ollama_request_timeout_seconds)
+        return float(self.model_request_timeout_seconds)
 
     def get_safe_display(self) -> dict[str, object]:
         """Return settings safe for display — secrets are masked."""

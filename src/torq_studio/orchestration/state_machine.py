@@ -61,7 +61,7 @@ WORKFLOW_TRANSITIONS: dict[WorkflowStatus, frozenset[WorkflowStatus]] = {
             WorkflowStatus.CANCELLED,
         }
     ),
-    WorkflowStatus.FAILED: frozenset(),
+    WorkflowStatus.FAILED: frozenset({WorkflowStatus.READY}),  # explicit bounded failed-stage retry
     WorkflowStatus.CANCELLED: frozenset(),
     WorkflowStatus.COMPLETED: frozenset(),
 }
@@ -109,7 +109,7 @@ STAGE_TRANSITIONS: dict[StageStatus, frozenset[StageStatus]] = {
     ),
     StageStatus.SUCCEEDED: frozenset({StageStatus.READY}),  # allow changes-requested re-run
     StageStatus.FAILED: frozenset({StageStatus.READY}),  # bounded stage retry
-    StageStatus.BLOCKED: frozenset({StageStatus.CANCELLED}),
+    StageStatus.BLOCKED: frozenset({StageStatus.PENDING, StageStatus.CANCELLED}),
     StageStatus.CANCELLED: frozenset(),
 }
 
@@ -137,7 +137,7 @@ WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     ),
     WorkItemStatus.SUCCEEDED: frozenset(),
     WorkItemStatus.FAILED: frozenset({WorkItemStatus.READY}),  # bounded retry
-    WorkItemStatus.BLOCKED: frozenset({WorkItemStatus.CANCELLED}),
+    WorkItemStatus.BLOCKED: frozenset({WorkItemStatus.PENDING, WorkItemStatus.CANCELLED}),
     WorkItemStatus.CANCELLED: frozenset(),
 }
 

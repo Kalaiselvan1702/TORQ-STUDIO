@@ -1,7 +1,7 @@
 """ModelGateway — provider-independent inference routing.
 
 Routes requests through the configured provider cascade
-(Gemini → Groq → Ollama), handling failover, retry, and
+(Groq → Gemini → Ollama), handling failover, retry, and
 circuit breaker logic. The Agent Controller only interacts
 with the gateway; it never instantiates providers directly.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from typing import Any
 
 from torq_code.config import ProviderName, Settings
@@ -18,6 +19,7 @@ from torq_code.errors import (
     ProviderAuthError,
     ProviderError,
     ProviderQuotaError,
+    ProviderTransientError,
     ProviderUnavailableError,
     CloudConsentError,
     TorqError,
@@ -64,6 +66,18 @@ class ModelGateway:
 
         # Event log for provider switches
         self._switch_events: list[dict[str, str]] = []
+
+    def get_provider(self, provider: ProviderName | str) -> BaseProvider | None:
+        """Return initialized adapter for ``provider``, or ``None`` if invalid/missing."""
+        try:
+            penum = (
+                provider
+                if isinstance(provider, ProviderName)
+                else ProviderName(str(provider).strip().lower())
+            )
+        except ValueError:
+            return None
+        return self._providers.get(penum)
 
     def sync_settings(self, settings: Settings) -> None:
         """Propagate updated runtime settings across the gateway and all provider adapters."""
@@ -155,8 +169,12 @@ class ModelGateway:
         if request.provider:
             try:
                 preferred_enum = ProviderName(request.provider)
-                if preferred_enum in providers:
+                if getattr(request, "strict_provider", False):
+                    providers = [preferred_enum]
+                elif preferred_enum in providers:
                     providers.remove(preferred_enum)
+                    providers.insert(0, preferred_enum)
+                else:
                     providers.insert(0, preferred_enum)
             except ValueError:
                 pass
@@ -164,6 +182,22 @@ class ModelGateway:
         primary_provider = providers[0]
         primary_provider_name = request.provider or primary_provider.value
         primary_model = request.model or self._providers[primary_provider].model_id
+        provider_attempts: list[dict[str, Any]] = []
+        hook = getattr(request, "telemetry_hook", None)
+
+        def _emit_telemetry(payload: dict[str, Any]) -> None:
+            if callable(hook):
+                try:
+                    hook(payload)
+                except Exception:
+                    pass
+
+        _emit_telemetry({
+            "event": "gateway_routing",
+            "requested_provider": primary_provider_name,
+            "requested_model": primary_model,
+            "provider_order": [p.value for p in providers],
+        })
 
         last_error: Exception | None = None
         primary_error: Exception | None = None
@@ -248,17 +282,38 @@ class ModelGateway:
                     else self._settings.groq_qwen_model
                 )
 
-            effective_request = request.model_copy(update={"model": req_model, "provider": provider_name.value})
+            # Determine provider-specific timeout if not explicitly pinned
+            req_timeout = getattr(request, "timeout_seconds", None)
+            if req_timeout is None and hasattr(self._settings, "get_provider_timeout"):
+                req_timeout = self._settings.get_provider_timeout(provider_name.value)
+
+            effective_request = request.model_copy(
+                update={
+                    "model": req_model,
+                    "provider": provider_name.value,
+                    "timeout_seconds": req_timeout,
+                }
+            )
+            if hook is not None:
+                effective_request.telemetry_hook = hook
 
             # Attempt the request with bounded retry
             try:
-                response = await self._attempt_with_retry(
-                    provider, breaker, effective_request
+                response, attempts_for_provider = await self._attempt_with_retry(
+                    provider,
+                    breaker,
+                    effective_request,
+                    attempt_offset=len(provider_attempts),
+                    telemetry_hook=hook,
                 )
+                provider_attempts.extend(attempts_for_provider)
 
                 # Success — establish stickiness and record requested vs actual model identity
                 response.requested_provider = primary_provider_name
                 response.requested_model = primary_model
+                response.provider_attempts = list(provider_attempts)
+                if attempts_for_provider:
+                    response.attempt_id = attempts_for_provider[-1].get("attempt_id")
 
                 if provider_name.value != primary_provider_name or (request.model and response.model != request.model):
                     response.fallback_used = True
@@ -304,6 +359,9 @@ class ModelGateway:
                 return response
 
             except ProviderError as e:
+                attempts_from_err = getattr(e, "_provider_attempts", None)
+                if isinstance(attempts_from_err, list):
+                    provider_attempts.extend(attempts_from_err)
                 last_error = e
                 if provider_name == primary_provider and primary_error is None:
                     primary_error = e
@@ -314,9 +372,13 @@ class ModelGateway:
                     # Safety refusals and non-failover application/policy errors must NEVER fail over
                     raise
 
-                # Do not trip long circuit-breaker lockouts on short per-minute rate limits
+                # Do not trip long circuit-breaker lockouts on per-minute rate limits
                 retry_sec = getattr(e, "retry_after_seconds", None)
-                is_short_rate_limit = isinstance(e, ProviderQuotaError) and retry_sec is not None and retry_sec <= 45.0
+                is_short_rate_limit = (
+                    isinstance(e, ProviderQuotaError)
+                    and retry_sec is not None
+                    and retry_sec <= 65.0
+                )
                 if not is_short_rate_limit:
                     breaker.record_failure()
 
@@ -343,41 +405,132 @@ class ModelGateway:
 
         # All providers exhausted
         if last_error:
-            raise ProviderUnavailableError(
+            exhausted = ProviderUnavailableError(
                 f"All providers exhausted. Last error: {last_error}",
                 provider="gateway",
+                http_status=getattr(last_error, "http_status", None),
+                rate_limit=getattr(last_error, "rate_limit", None),
             )
-        raise ProviderUnavailableError(
+            setattr(exhausted, "_provider_attempts", provider_attempts)
+            raise exhausted
+        no_prov = ProviderUnavailableError(
             "No configured providers available. Run 'torq doctor' to check setup.",
             provider="gateway",
         )
+        setattr(no_prov, "_provider_attempts", provider_attempts)
+        raise no_prov
 
     async def _attempt_with_retry(
         self,
         provider: BaseProvider,
         breaker: CircuitBreaker,
         request: InferenceRequest,
-    ) -> InferenceResponse:
+        *,
+        attempt_offset: int = 0,
+        telemetry_hook: Any | None = None,
+    ) -> tuple[InferenceResponse, list[dict[str, Any]]]:
         """Attempt a request with bounded retry on retryable errors."""
-        max_cap = 3
+        max_cap = int(getattr(self._settings, "max_model_retry_attempts", 3) or 3)
         last_error: Exception | None = None
+        attempts: list[dict[str, Any]] = []
 
         attempt = 0
         while True:
+            attempt_id = f"att-{uuid.uuid4().hex[:10]}"
+            attempt_order = attempt_offset + len(attempts) + 1
+            if callable(telemetry_hook):
+                try:
+                    telemetry_hook({
+                        "event": "provider_attempt_started",
+                        "attempt_id": attempt_id,
+                        "attempt_order": attempt_order,
+                        "provider": provider.name,
+                        "model": request.model or provider.model_id,
+                    })
+                except Exception:
+                    pass
+            started = time.monotonic()
             try:
-                return await provider.complete(request)
+                per_attempt_timeout = getattr(request, "timeout_seconds", None)
+                if per_attempt_timeout is not None and float(per_attempt_timeout) > 0:
+                    try:
+                        response = await asyncio.wait_for(
+                            provider.complete(request),
+                            timeout=float(per_attempt_timeout),
+                        )
+                    except (asyncio.TimeoutError, TimeoutError) as timeout_exc:
+                        raise ProviderTransientError(
+                            f"{provider.name} request exceeded timeout of {float(per_attempt_timeout):g}s",
+                            provider=provider.name,
+                            http_status=408,
+                        ) from timeout_exc
+                else:
+                    response = await provider.complete(request)
+                attempts.append({
+                    "attempt_id": attempt_id,
+                    "attempt_order": attempt_order,
+                    "provider": provider.name,
+                    "model": response.model or request.model or provider.model_id,
+                    "status": "succeeded",
+                    "duration_ms": round((time.monotonic() - started) * 1000.0, 2),
+                    "http_status": (response.rate_limit or {}).get("http_status", 200),
+                    "rate_limit": response.rate_limit,
+                })
+                if callable(telemetry_hook):
+                    try:
+                        telemetry_hook({
+                            "event": "provider_attempt_succeeded",
+                            "attempt_id": attempt_id,
+                            "attempt_order": attempt_order,
+                            "provider": provider.name,
+                            "model": response.model or request.model or provider.model_id,
+                            "rate_limit": response.rate_limit,
+                            "attempts": list(attempts),
+                        })
+                    except Exception:
+                        pass
+                return response, attempts
             except ProviderError as e:
                 classified = classify_error(e)
                 allowed_retries = min(classified.max_retries, max_cap) if classified.max_retries > 0 else 0
+                attempts.append({
+                    "attempt_id": attempt_id,
+                    "attempt_order": attempt_order,
+                    "provider": provider.name,
+                    "model": request.model or provider.model_id,
+                    "status": "failed",
+                    "duration_ms": round((time.monotonic() - started) * 1000.0, 2),
+                    "error_category": classified.action.value,
+                    "error_type": type(e).__name__,
+                    "http_status": getattr(e, "http_status", None),
+                    "rate_limit": getattr(e, "rate_limit", None),
+                })
+                if callable(telemetry_hook):
+                    try:
+                        telemetry_hook({
+                            "event": "provider_attempt_failed",
+                            "attempt_id": attempt_id,
+                            "attempt_order": attempt_order,
+                            "provider": provider.name,
+                            "model": request.model or provider.model_id,
+                            "error_category": classified.action.value,
+                            "error_type": type(e).__name__,
+                            "http_status": getattr(e, "http_status", None),
+                            "rate_limit": getattr(e, "rate_limit", None),
+                            "attempts": list(attempts),
+                        })
+                    except Exception:
+                        pass
 
                 if classified.action == ErrorAction.RETRY and attempt < allowed_retries:
                     # Bounded retry with backoff or explicit retry-after header
                     retry_after = getattr(e, "retry_after_seconds", None)
-                    if retry_after and retry_after > 40.0:
+                    if retry_after and retry_after > 65.0:
                         # Long quota lockout (e.g. TPD / daily limit exceeded) — do not sleep; failover immediately
+                        setattr(e, "_provider_attempts", attempts)
                         raise
                     if isinstance(e, ProviderQuotaError):
-                        wait = min(max(float(retry_after or 2.0) + 0.5, 1.5), 41.0)
+                        wait = min(max(float(retry_after or 2.0) + 0.5, 1.5), 66.0)
                         allowed_retries = min(allowed_retries, 2)
                     else:
                         wait = retry_after if retry_after and retry_after > 0 else min(2 ** attempt, 5)
@@ -395,14 +548,18 @@ class ModelGateway:
                     continue
 
                 # Not retryable or retries exhausted — propagate for failover
+                setattr(e, "_provider_attempts", attempts)
                 raise
 
         # Should not reach here, but satisfy type checker
         if last_error:
+            setattr(last_error, "_provider_attempts", attempts)
             raise last_error
-        raise ProviderUnavailableError(
+        exhausted_retry = ProviderUnavailableError(
             f"Retry exhausted for {provider.name}", provider=provider.name
         )
+        setattr(exhausted_retry, "_provider_attempts", attempts)
+        raise exhausted_retry
 
     async def health_check_all(self) -> dict[str, dict[str, Any]]:
         """Check health of all providers. Used by `torq doctor`."""

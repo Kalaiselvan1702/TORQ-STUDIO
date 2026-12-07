@@ -137,7 +137,7 @@ class AgentContextBuilder:
                 "### REQUIRED OUTPUT JSON SCHEMA",
                 "Return ONLY valid JSON matching this schema (no extra unknown fields):",
                 "```json",
-                json.dumps(definition.output_schema, indent=2),
+                json.dumps(definition.output_schema, separators=(",", ":")),
                 "```",
             ]
         )

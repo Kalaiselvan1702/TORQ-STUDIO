@@ -210,6 +210,27 @@ class FullSDLCFactoryService:
             resolved_id, actor_id=actor_id, feedback=feedback
         )
 
+    async def retry_failed_stage(
+        self,
+        workflow_id: str,
+        stage_id: str,
+        *,
+        actor_id: str = "user",
+        reason: str | None = None,
+        resume: bool = True,
+    ) -> WorkflowRun:
+        """Reset a failed stage for bounded retry and optionally resume workflow execution."""
+        run, _stage = self.orchestrator.retry_failed_stage(
+            workflow_id,
+            stage_id,
+            actor_type="user",
+            actor_id=actor_id,
+            reason=reason,
+        )
+        if resume:
+            return await self.orchestrator.resume_workflow(workflow_id, actor_id=actor_id)
+        return run
+
     # ── Status, Artifacts, Lineage, Events, Delivery & Recovery ──────
 
     def get_workflow_status(self, workflow_id: str) -> dict[str, Any]:

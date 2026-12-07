@@ -24,6 +24,8 @@ from torq_studio.ui.schemas import (
     StudioApprovalDecisionRequest,
     StudioCreateProjectWorkflowRequest,
     StudioErrorResponse,
+    StudioProviderSettingsRequest,
+    StudioProviderTestRequest,
     StudioWorkflowActionRequest,
 )
 from torq_studio.ui.service_adapter import StudioWorkbenchService
@@ -117,6 +119,28 @@ def create_studio_router(service: StudioWorkbenchService) -> APIRouter:
     @router.get("/settings")
     async def studio_settings() -> dict[str, Any]:
         return await service.get_safe_settings()
+
+    @router.post("/settings/provider")
+    async def studio_update_provider_settings(
+        req: StudioProviderSettingsRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await service.update_provider_settings(req)
+        except Exception as exc:
+            _raise_studio_http(exc)
+
+    @router.post("/providers/{provider_name}/test")
+    async def studio_test_provider(
+        provider_name: str, req: StudioProviderTestRequest | None = None
+    ) -> dict[str, Any]:
+        pname = _safe_id(provider_name, "provider_name")
+        payload = req or StudioProviderTestRequest()
+        try:
+            return await service.test_provider(
+                pname, model=payload.model, live=payload.live
+            )
+        except Exception as exc:
+            _raise_studio_http(exc)
 
     # ── Workspaces & Projects ────────────────────────────────────────
 
@@ -223,6 +247,21 @@ def create_studio_router(service: StudioWorkbenchService) -> APIRouter:
         wid = _safe_id(workflow_id, "workflow_id")
         try:
             return service.cancel_workflow(wid, req or StudioWorkflowActionRequest())
+        except Exception as exc:
+            _raise_studio_http(exc)
+
+    @router.post("/workflows/{workflow_id}/stages/{stage_id}/retry")
+    async def studio_retry_workflow_stage(
+        workflow_id: str,
+        stage_id: str,
+        req: StudioWorkflowActionRequest | None = None,
+    ) -> dict[str, Any]:
+        wid = _safe_id(workflow_id, "workflow_id")
+        sid = _safe_id(stage_id, "stage_id")
+        try:
+            return await service.retry_stage(
+                wid, sid, req or StudioWorkflowActionRequest()
+            )
         except Exception as exc:
             _raise_studio_http(exc)
 

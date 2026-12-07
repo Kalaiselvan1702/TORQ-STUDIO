@@ -12,6 +12,8 @@ from torq_studio.runtime.contracts import AgentExecutionEvent, AgentInvocation
 EVENT_EXECUTION_STARTED = "agent.execution_started"
 EVENT_CONTEXT_PREPARED = "agent.context_prepared"
 EVENT_MODEL_REQUEST_STARTED = "agent.model_request_started"
+EVENT_MODEL_ATTEMPT_FAILED = "agent.model_attempt_failed"
+EVENT_PROVIDER_FAILOVER = "agent.provider_failover"
 EVENT_TOOL_CALL_REQUESTED = "agent.tool_call_requested"
 EVENT_TOOL_CALL_COMPLETED = "agent.tool_call_completed"
 EVENT_OUTPUT_VALIDATION_STARTED = "agent.output_validation_started"

@@ -13,7 +13,7 @@ class TestSettingsDefaults:
     def test_default_provider_order(self):
         settings = Settings(_env_file=None)
         assert settings.model_provider_order == [
-            ProviderName.GEMINI, ProviderName.GROQ, ProviderName.OLLAMA
+            ProviderName.GROQ, ProviderName.GEMINI, ProviderName.OLLAMA
         ]
 
     def test_default_gemini_model(self):

@@ -16,12 +16,12 @@ if TYPE_CHECKING:
 class ExecutionBudget(BaseModel):
     """Conservative, validated execution bounds for a single agent invocation."""
 
-    max_iterations: int = Field(default=8, ge=1, le=100)
-    max_tool_calls: int = Field(default=24, ge=0, le=200)
-    max_wall_clock_seconds: float = Field(default=300.0, ge=1.0, le=3600.0)
-    request_timeout_seconds: float = Field(default=90.0, ge=1.0, le=600.0)
+    max_iterations: int = Field(default=25, ge=1, le=100)
+    max_tool_calls: int = Field(default=60, ge=0, le=200)
+    max_wall_clock_seconds: float = Field(default=900.0, ge=1.0, le=3600.0)
+    request_timeout_seconds: float = Field(default=180.0, ge=1.0, le=1800.0)
     max_schema_repair_attempts: int = Field(default=1, ge=0, le=3)
-    max_context_chars: int = Field(default=32_000, ge=256, le=200_000)
+    max_context_chars: int = Field(default=96_000, ge=256, le=300_000)
     max_output_tokens: int | None = Field(default=None, ge=64, le=131_072)
 
     def clamp_to_global(self, settings: StudioSettings) -> ExecutionBudget:
@@ -81,7 +81,7 @@ class BudgetTracker:
             )
 
     def next_request_timeout(self) -> float:
-        """Return effective timeout for the next model request."""
+        """Return effective per-attempt timeout bounded by remaining wall-clock budget."""
         remaining = self.remaining_wall_clock_seconds()
         if remaining <= 0.0:
             raise ExecutionTimeoutError(
@@ -89,6 +89,21 @@ class BudgetTracker:
                 safe_detail="wall-clock timeout",
             )
         return min(self.budget.request_timeout_seconds, remaining)
+
+    def resolve_provider_request_timeout(self, provider_timeout: float | None = None) -> float:
+        """Return per-attempt timeout respecting both provider policy and remaining wall clock."""
+        remaining = self.remaining_wall_clock_seconds()
+        if remaining <= 0.0:
+            raise ExecutionTimeoutError(
+                f"Execution exceeded wall-clock limit of {self.budget.max_wall_clock_seconds:g}s.",
+                safe_detail="wall-clock timeout",
+            )
+        cap = (
+            max(self.budget.request_timeout_seconds, float(provider_timeout))
+            if provider_timeout is not None
+            else self.budget.request_timeout_seconds
+        )
+        return min(cap, remaining)
 
     def consume_iteration(self) -> int:
         """Check and consume one model iteration."""

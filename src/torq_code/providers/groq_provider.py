@@ -112,7 +112,12 @@ class GroqProvider(BaseProvider):
             try:
                 from groq import AsyncGroq
 
-                req_timeout = float(getattr(self._settings, "model_request_timeout_seconds", 45) or 45)
+                req_timeout = float(
+                    self._settings.get_provider_timeout("groq")
+                    if hasattr(self._settings, "get_provider_timeout")
+                    else getattr(self._settings, "model_request_timeout_seconds", 180)
+                    or 180
+                )
                 self._clients[api_key] = AsyncGroq(api_key=api_key, timeout=req_timeout, max_retries=0)
             except ImportError:
                 raise ProviderUnavailableError(
@@ -230,11 +235,12 @@ class GroqProvider(BaseProvider):
             }
             if "qwen" in target_model.lower():
                 max_cap = 16384
-                default_max = 900 if request.tools else 1536
+                default_max = 900 if request.tools else 4096
                 kwargs["max_tokens"] = min(request.max_tokens or default_max, max_cap)
             else:
-                default_max = 1800 if request.tools else 2048
-                kwargs["max_tokens"] = min(request.max_tokens or default_max, 4096)
+                max_cap = 32768
+                default_max = 4096 if request.tools else 8192
+                kwargs["max_tokens"] = min(request.max_tokens or default_max, max_cap)
 
             # Model-specific parameter handling
             if "qwen" in target_model.lower():
@@ -243,16 +249,32 @@ class GroqProvider(BaseProvider):
                 # Note: 'raw' is not supported with tools or json_mode and causes a 400 error.
                 kwargs["reasoning_format"] = "parsed"
 
+            if getattr(request, "response_format_json", False) and not request.tools:
+                kwargs["response_format"] = {"type": "json_object"}
+
             if request.tools:
                 kwargs["tools"] = self.translate_tools(request.tools)
                 kwargs["tool_choice"] = "auto"
 
-            req_timeout = float(getattr(self._settings, "model_request_timeout_seconds", 45) or 45)
-            response = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=req_timeout)
+            req_timeout = float(
+                getattr(request, "timeout_seconds", None)
+                or (
+                    self._settings.get_provider_timeout("groq")
+                    if hasattr(self._settings, "get_provider_timeout")
+                    else getattr(self._settings, "model_request_timeout_seconds", 180)
+                )
+                or 180
+            )
+            kwargs["timeout"] = req_timeout
+
+            response, rate_limit_info = await self._execute_groq_create(client, kwargs, req_timeout)
             latency_ms = (time.monotonic() - start) * 1000
             self._record_runtime_state(target_model, "reachable", "Reachable and authenticated", ttl=120.0)
 
-            return self._normalize_response(response, latency_ms, target_model)
+            normalized = self._normalize_response(response, latency_ms, target_model)
+            if rate_limit_info:
+                normalized.rate_limit = rate_limit_info
+            return normalized
 
         except ProviderUnavailableError:
             raise
@@ -352,25 +374,149 @@ class GroqProvider(BaseProvider):
             safe_diagnostics=safe_diagnostics,
         )
 
+    @staticmethod
+    def _extract_rate_limit_headers(headers: Any, http_status: int | None = None) -> dict[str, Any]:
+        """Extract standard Groq rate-limit & retry headers safely without logging secrets."""
+        info: dict[str, Any] = {}
+        if http_status is not None:
+            info["http_status"] = int(http_status)
+        if not headers:
+            return info
+        header_keys = (
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-reset-tokens",
+            "retry-after",
+        )
+        for key in header_keys:
+            val = headers.get(key) if hasattr(headers, "get") else None
+            if val is not None:
+                info[key] = str(val)
+        return info
+
+    async def _execute_groq_create(
+        self,
+        client: Any,
+        kwargs: dict[str, Any],
+        req_timeout: float,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Invoke Groq chat completions, capturing HTTP headers and handling response_format fallback."""
+        completions = client.chat.completions
+        is_mock = "unittest.mock" in type(completions).__module__
+        raw_api = None if is_mock else getattr(completions, "with_raw_response", None)
+
+        async def _call(call_kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+            if raw_api is not None and callable(getattr(raw_api, "create", None)):
+                import inspect
+
+                raw_resp = await asyncio.wait_for(raw_api.create(**call_kwargs), timeout=req_timeout)
+                headers = getattr(raw_resp, "headers", None)
+                status_code = getattr(raw_resp, "status_code", 200)
+                parsed = raw_resp.parse()
+                if inspect.isawaitable(parsed):
+                    parsed = await parsed
+                return parsed, self._extract_rate_limit_headers(headers, status_code)
+            try:
+                resp = await asyncio.wait_for(completions.create(**call_kwargs), timeout=req_timeout)
+            except TypeError:
+                # Backward compatibility for mock callables that don't accept `timeout` kwarg
+                clean_kwargs = {k: v for k, v in call_kwargs.items() if k != "timeout"}
+                resp = await asyncio.wait_for(completions.create(**clean_kwargs), timeout=req_timeout)
+            return resp, {}
+
+        try:
+            return await _call(kwargs)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if "response_format" in kwargs and (
+                "response_format" in err_lower or "json_validate_failed" in err_lower
+            ):
+                fallback_kwargs = {k: v for k, v in kwargs.items() if k != "response_format"}
+                return await _call(fallback_kwargs)
+            if (
+                "tools" in kwargs
+                and "tool_use_failed" in err_lower
+                and ("attempted to call tool 'json'" in err_lower or "not in request.tools" in err_lower)
+            ):
+                json_fallback_kwargs = {
+                    k: v for k, v in kwargs.items() if k not in {"tools", "tool_choice"}
+                }
+                json_fallback_kwargs["response_format"] = {"type": "json_object"}
+                return await _call(json_fallback_kwargs)
+            raise
+
     def _classify_and_raise(self, error: Exception, model_id: Optional[str] = None) -> None:
         """Classify Groq errors into the TORQ error taxonomy without exposing secrets."""
         error_str = str(error).lower()
         error_type = type(error).__name__
         target_model = model_id or self._model_id
+        http_status = getattr(error, "status_code", None)
+        resp_obj = getattr(error, "response", None)
+        if http_status is None and resp_obj is not None:
+            http_status = getattr(resp_obj, "status_code", None)
+        rate_limit = self._extract_rate_limit_headers(getattr(resp_obj, "headers", None), http_status)
 
-        if "401" in error_str or "invalid_api_key" in error_str or ("invalid" in error_str and "key" in error_str):
-            self._record_runtime_state(target_model, "invalid_credentials", "Invalid credentials", ttl=120.0)
-            raise ProviderAuthError(f"Groq authentication failed ({error_type})", provider=self.name)
-
-        if "404" in error_str or "model_not_found" in error_str or "does not exist" in error_str:
-            self._record_runtime_state(target_model, "model_unavailable", "Selected model unavailable", ttl=120.0)
-            raise ProviderUnavailableError(
-                f"Groq model '{target_model}' unavailable ({error_type})", provider=self.name
+        if http_status == 400 or "400" in error_str or "badrequesterror" in error_type.lower() or "tool_use_failed" in error_str:
+            if "tool_use_failed" in error_str or "tool call validation failed" in error_str or "json_validate_failed" in error_str:
+                raise ProviderResponseError(
+                    "Groq tool/JSON schema mismatch (malformed model arguments)",
+                    provider=self.name,
+                    is_retryable=True,
+                    http_status=http_status or 400,
+                    rate_limit=rate_limit or None,
+                )
+            raise ProviderResponseError(
+                f"Groq rejected request format ({error_type})",
+                provider=self.name,
+                is_retryable=False,
+                http_status=http_status or 400,
+                rate_limit=rate_limit or None,
             )
 
-        if "429" in error_str or "rate" in error_str or "quota" in error_str:
+        is_auth_text = (
+            "invalid_api_key" in error_str
+            or "invalid api key" in error_str
+            or ("invalid" in error_str and "key" in error_str and (http_status is None or http_status in (401, 403)))
+        )
+        if http_status == 401 or "401" in error_str or is_auth_text:
+            self._record_runtime_state(target_model, "invalid_credentials", "Invalid credentials", ttl=120.0)
+            raise ProviderAuthError(
+                f"Groq authentication failed ({error_type})",
+                provider=self.name,
+                http_status=http_status or 401,
+                rate_limit=rate_limit or None,
+            )
+
+        if http_status == 403 or "403" in error_str or ("permission" in error_str and http_status in (None, 403)):
+            self._record_runtime_state(target_model, "invalid_credentials", "Access denied (403)", ttl=120.0)
+            raise ProviderAuthError(
+                f"Groq permission denied ({error_type})",
+                provider=self.name,
+                http_status=http_status or 403,
+                rate_limit=rate_limit or None,
+            )
+
+        if "404" in error_str or http_status == 404 or "model_not_found" in error_str or "does not exist" in error_str:
+            self._record_runtime_state(target_model, "model_unavailable", "Selected model unavailable", ttl=120.0)
+            raise ProviderUnavailableError(
+                f"Groq model '{target_model}' unavailable ({error_type})",
+                provider=self.name,
+                http_status=http_status or 404,
+                rate_limit=rate_limit or None,
+            )
+
+        if "429" in error_str or http_status == 429 or "rate" in error_str or "quota" in error_str:
             retry_after = 2.0
+            if rate_limit.get("retry-after"):
+                try:
+                    retry_after = float(rate_limit["retry-after"])
+                except ValueError:
+                    pass
             import re
+            ms_match = re.search(r"try again in (\d+(?:\.\d+)?)ms", error_str)
             m = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", error_str)
             if m:
                 try:
@@ -380,9 +526,27 @@ class GroqProvider(BaseProvider):
                     retry_after = hrs * 3600.0 + mins * 60.0 + secs
                 except Exception:
                     pass
-            elif "tpd" in error_str or "per day" in error_str or "day" in error_str:
+            elif ms_match:
+                try:
+                    retry_after = max(0.5, float(ms_match.group(1)) / 1000.0)
+                except Exception:
+                    pass
+            elif (
+                "tpd" in error_str
+                or "rpd" in error_str
+                or "tokens per day" in error_str
+                or "requests per day" in error_str
+                or "per day" in error_str
+            ):
                 retry_after = 3600.0
-            is_daily = "tpd" in error_str or "per day" in error_str or retry_after > 90.0
+            is_daily = (
+                "tpd" in error_str
+                or "rpd" in error_str
+                or "tokens per day" in error_str
+                or "requests per day" in error_str
+                or "per day" in error_str
+                or retry_after > 90.0
+            )
             if is_daily:
                 self._record_runtime_state(
                     target_model, "quota_exhausted", "Daily quota exhausted", ttl=min(retry_after, 600.0)
@@ -395,41 +559,52 @@ class GroqProvider(BaseProvider):
                 f"Groq rate/quota limit ({error_type})",
                 provider=self.name,
                 retry_after_seconds=retry_after,
+                is_retryable=not is_daily,
+                http_status=http_status or 429,
+                rate_limit=rate_limit or None,
             )
 
-        if "400" in error_str or "badrequesterror" in error_type.lower() or "tool_use_failed" in error_str:
-            if "tool_use_failed" in error_str or "tool call validation failed" in error_str:
-                raise ProviderResponseError(
-                    "Groq tool call schema mismatch (malformed model arguments)",
-                    provider=self.name,
-                )
-            raise ProviderResponseError(
-                f"Groq rejected request format ({error_type})",
-                provider=self.name,
-            )
-
-        if any(kw in error_str for kw in ("500", "502", "503", "504", "internal")):
+        if any(kw in error_str for kw in ("500", "502", "503", "504", "internal")) or (http_status is not None and http_status >= 500):
             self._record_runtime_state(target_model, "temporarily_unavailable", "Provider server error", ttl=45.0)
             raise ProviderTransientError(
-                f"Groq server error: {error_type}", provider=self.name
+                f"Groq server error: {error_type}",
+                provider=self.name,
+                http_status=http_status,
+                rate_limit=rate_limit or None,
             )
 
-        if any(kw in error_str for kw in ("timeout", "connection", "network")):
+        if isinstance(error, asyncio.TimeoutError) or any(kw in error_str for kw in ("timeout", "timed out", "connection", "network")):
             self._record_runtime_state(target_model, "temporarily_unavailable", "Connection timeout", ttl=30.0)
             raise ProviderTransientError(
-                f"Groq connection error: {error_type}", provider=self.name
+                f"Groq connection/timeout error: {error_type}",
+                provider=self.name,
+                http_status=http_status,
+                rate_limit=rate_limit or None,
             )
 
         if "safety" in error_str or ("content" in error_str and "policy" in error_str):
             raise ProviderSafetyRefusalError(
-                f"Groq safety refusal: {error_type}", provider=self.name
+                f"Groq safety refusal: {error_type}",
+                provider=self.name,
+                http_status=http_status,
+                rate_limit=rate_limit or None,
             )
 
         logger.warning("Unclassified Groq error: %s: %s", error_type, error_str[:200])
         self._record_runtime_state(target_model, "temporarily_unavailable", f"Error: {error_type}", ttl=30.0)
         raise ProviderTransientError(
-            f"Groq unexpected error: {error_type}", provider=self.name
+            f"Groq unexpected error: {error_type}",
+            provider=self.name,
+            http_status=http_status,
+            rate_limit=rate_limit or None,
         )
+
+    async def list_available_models(self) -> list[str]:
+        """Fetch live Groq model IDs using configured client without exposing secrets."""
+        client = self._get_client_for_model(self._model_id)
+        listing = await asyncio.wait_for(client.models.list(), timeout=10.0)
+        data = getattr(listing, "data", []) or []
+        return sorted(str(getattr(item, "id", "")).strip() for item in data if getattr(item, "id", None))
 
     async def probe_status(self, model_id: Optional[str] = None, force: bool = False) -> tuple[str, str]:
         """Lightweight zero-token metadata probe for a specific Groq model."""

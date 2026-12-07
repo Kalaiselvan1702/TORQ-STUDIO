@@ -67,6 +67,7 @@ class FactoryOrchestrator:
             self.approval_manager,
             self.scheduler,
             self.event_bus,
+            settings=self.settings,
         )
         self.recovery_manager = recovery_manager or RecoveryManager(
             self.store, self.approval_manager, self.event_bus
@@ -253,6 +254,24 @@ class FactoryOrchestrator:
             actor_id=actor_id,
             cancellation_event=cancellation_event,
             is_resume=True,
+        )
+
+    def retry_failed_stage(
+        self,
+        workflow_id: str,
+        stage_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "user",
+        reason: str | None = None,
+    ) -> tuple[WorkflowRun, WorkflowStage]:
+        """Reset a failed stage to READY for bounded retry while preserving audit history."""
+        return self.workflow_engine.retry_failed_stage(
+            workflow_id,
+            stage_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=reason,
         )
 
     def cancel_workflow(

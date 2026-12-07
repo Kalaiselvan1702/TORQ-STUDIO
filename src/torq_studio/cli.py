@@ -156,7 +156,7 @@ def doctor(
             f"(auto-created on first run, target schema v{SCHEMA_VERSION})",
         )
 
-    # Workspace safety & concurrency invariants
+    # Workspace safety, budgets & concurrency invariants
     try:
         wt_dir = settings.resolve_studio_worktrees_dir(create=False)
         _emit_status(
@@ -165,6 +165,16 @@ def doctor(
             f"worktrees={wt_dir}, concurrency_enabled={settings.concurrency_enabled} "
             f"(dev_cap={settings.max_concurrent_developers}, "
             f"agent_cap={settings.max_concurrent_agents})",
+        )
+        _emit_status(
+            "HEALTHY",
+            f"Execution budgets: groq={settings.get_provider_timeout('groq')}s, "
+            f"gemini={settings.get_provider_timeout('gemini')}s, "
+            f"ollama={settings.get_provider_timeout('ollama')}s, "
+            f"agent={settings.agent_execution_timeout_seconds}s, "
+            f"stage={settings.workflow_stage_timeout_seconds}s, "
+            f"iters={settings.studio_max_agent_iterations}, "
+            f"tools={settings.max_tool_calls_per_execution}",
         )
     except Exception as exc:
         _emit_status("FAILED", f"Workspace safety configuration invalid: {exc}")
@@ -190,8 +200,9 @@ def doctor(
         )
 
     table = Table(title="Provider Status (no external paid API probes)", box=box.SIMPLE)
-    table.add_column("Provider", style="bold")
+    table.add_column("Priority / Provider", style="bold")
     table.add_column("Model")
+    table.add_column("Timeout")
     table.add_column("Configured")
     table.add_column("Status")
 
@@ -209,19 +220,34 @@ def doctor(
                 model_base = settings.ollama_model.split(":")[0].lower()
                 ollama_has_model = any(m.lower().startswith(model_base) for m in models_list)
 
-    for provider in ProviderName:
+    configured_providers = settings.get_configured_providers()
+    first_cfg = settings.model_provider_order[0]
+    fallback_prim = first_cfg if isinstance(first_cfg, ProviderName) else ProviderName(str(first_cfg))
+    primary_provider = configured_providers[0] if configured_providers else fallback_prim
+    ordered_providers: list[ProviderName] = [
+        p if isinstance(p, ProviderName) else ProviderName(str(p))
+        for p in settings.model_provider_order
+    ]
+    for p in ProviderName:
+        if p not in ordered_providers:
+            ordered_providers.append(p)
+
+    for rank, provider in enumerate(ordered_providers, start=1):
         configured = settings.is_provider_configured(provider)
-        if provider == ProviderName.GEMINI:
-            model = settings.gemini_model
+        role_tag = " [PRIMARY]" if provider == primary_provider else ""
+        t_sec = f"{settings.get_provider_timeout(provider.value)}s"
+        if provider == ProviderName.GROQ:
+            model = settings.groq_model
+            qwen_note = " + Qwen3.8" if settings.groq_qwen_api_key else ""
             status = (
-                "[green]HEALTHY (configured)[/]"
+                f"[green]HEALTHY (configured{qwen_note})[/]"
                 if configured
                 else "[dim]UNAVAILABLE (not configured)[/]"
             )
-        elif provider == ProviderName.GROQ:
-            model = settings.groq_model
+        elif provider == ProviderName.GEMINI:
+            model = settings.gemini_model
             status = (
-                "[green]HEALTHY (configured)[/]"
+                "[green]HEALTHY (configured, secondary)[/]"
                 if configured
                 else "[dim]UNAVAILABLE (not configured)[/]"
             )
@@ -236,7 +262,13 @@ def doctor(
             else:
                 status = "[dim]UNAVAILABLE (not installed)[/]"
 
-        table.add_row(provider.value, model, "yes" if configured else "no", status)
+        table.add_row(
+            f"#{rank} {provider.value}{role_tag}",
+            model,
+            t_sec,
+            "yes" if configured else "no",
+            status,
+        )
 
     console.print(table)
 
@@ -264,6 +296,110 @@ def doctor(
         console.print("[bold red]Doctor check detected FAILED subsystem(s).[/]")
         raise typer.Exit(1)
     console.print("[bold green]Doctor check complete.[/]")
+
+
+@app.command(name="provider-test")
+def provider_test(
+    provider: str = typer.Option(
+        "groq", "--provider", "-p", help="Provider name: groq, gemini, or ollama"
+    ),
+    model: str | None = typer.Option(None, "--model", "-m", help="Optional model ID override"),
+    live: bool = typer.Option(
+        True, "--live/--metadata-only", help="Run a minimal single-turn completion test"
+    ),
+) -> None:
+    """Explicitly test a provider's configuration, discovery, and live inference readiness."""
+    from torq_code.gateway import ConversationMessage, InferenceRequest, MessageRole
+    from torq_code.gateway.model_gateway import ModelGateway
+    from torq_code.gateway.model_registry import ModelRegistry
+
+    settings = StudioSettings()
+    cleaned = provider.strip().lower()
+    try:
+        penum = ProviderName(cleaned)
+    except ValueError as exc:
+        console.print(f"{ICON_FAIL} Unknown provider '{provider}'. Use groq, gemini, or ollama.")
+        raise typer.Exit(1) from exc
+
+    gateway = ModelGateway(settings)
+    adapter = gateway.get_provider(penum)
+    if adapter is None:
+        console.print(f"{ICON_FAIL} Provider '{cleaned}' is not initialized.")
+        raise typer.Exit(1)
+
+    target_model = model or adapter.model_id
+    configured = (
+        adapter.is_configured_for_model(target_model)
+        if penum == ProviderName.GROQ and hasattr(adapter, "is_configured_for_model")
+        else adapter.is_configured()
+    )
+    if not configured:
+        console.print(f"{ICON_FAIL} Provider '{cleaned}' ({target_model}) is not configured.")
+        raise typer.Exit(1)
+
+    async def _run() -> dict[str, object]:
+        discovery: dict[str, object] | None = None
+        if penum == ProviderName.GROQ:
+            discovery = await ModelRegistry.discover_groq_models(settings)
+        if hasattr(adapter, "probe_status"):
+            if penum == ProviderName.GROQ:
+                probe_state, probe_detail = await adapter.probe_status(target_model, force=True)
+            else:
+                probe_state, probe_detail = await adapter.probe_status(force=True)
+        else:
+            probe_state, probe_detail = ("configured", "ready")
+
+        out: dict[str, object] = {
+            "provider": cleaned,
+            "model": target_model,
+            "configured": configured,
+            "metadata_status": probe_state,
+            "metadata_detail": probe_detail,
+            "discovery": discovery,
+        }
+        if not live:
+            return out
+        if penum != ProviderName.OLLAMA and not settings.allow_cloud_inference:
+            out["ok"] = False
+            out["error"] = "ALLOW_CLOUD_INFERENCE=false"
+            return out
+        req = InferenceRequest(
+            messages=[
+                ConversationMessage(
+                    role=MessageRole.USER,
+                    content='Respond with exact JSON: {"ok": true}',
+                )
+            ],
+            provider=cleaned,
+            model=target_model,
+            max_tokens=32,
+            temperature=0.0,
+            timeout_seconds=min(float(settings.get_provider_timeout(cleaned)), 30.0),
+            response_format_json=cleaned != "ollama",
+            strict_provider=True,
+            allow_cloud_inference=settings.allow_cloud_inference,
+            allow_cloud_code_context=settings.allow_cloud_code_context,
+        )
+        resp = await gateway.complete(req)
+        out.update({
+            "ok": True,
+            "actual_provider": resp.provider,
+            "actual_model": resp.model,
+            "latency_ms": round(resp.latency_ms or 0.0, 2),
+            "tokens": resp.usage.model_dump(mode="json") if resp.usage else None,
+            "rate_limit": resp.rate_limit,
+        })
+        return out
+
+    try:
+        summary = asyncio.run(_run())
+    except Exception as exc:
+        console.print(f"{ICON_FAIL} Provider test failed: {exc}")
+        raise typer.Exit(1) from exc
+
+    typer.echo(json.dumps(summary, indent=2, default=str))
+    if not summary.get("ok", summary.get("metadata_status") == "reachable"):
+        raise typer.Exit(1)
 
 
 @app.command(name="config")
@@ -542,6 +678,41 @@ def workflow_cancel(
     svc = _build_workflow_service(db_path)
     run = svc.cancel_workflow(workflow_id, actor_id=actor_id, reason=reason)
     typer.echo(json.dumps({"workflow_id": run.workflow_id, "status": run.status.value}, indent=2))
+
+
+@workflow_app.command(name="retry")
+def workflow_retry(
+    workflow_id: str = typer.Argument(..., help="Workflow run identifier"),
+    stage_id: str = typer.Argument(..., help="Failed stage identifier to retry"),
+    actor_id: str = typer.Option("user", "--actor", help="Actor ID"),
+    reason: str = typer.Option("manual retry via CLI", "--reason", help="Retry reason"),
+    wait: bool = typer.Option(
+        True, "--wait/--prepare-only", help="Resume workflow execution immediately"
+    ),
+    db_path: str | None = typer.Option(None, "--db", help="Optional path to studio.db"),
+) -> None:
+    """Safely retry a failed workflow stage while preserving previous failed telemetry."""
+    svc = _build_workflow_service(db_path)
+    run = asyncio.run(
+        svc.retry_failed_stage(
+            workflow_id,
+            stage_id,
+            actor_id=actor_id,
+            reason=reason,
+            resume=wait,
+        )
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "workflow_id": run.workflow_id,
+                "status": run.status.value,
+                "current_stage_id": run.current_stage_id,
+                "failure_reason": run.failure_reason,
+            },
+            indent=2,
+        )
+    )
 
 
 @workflow_app.command(name="delivery")

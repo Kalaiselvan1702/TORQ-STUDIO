@@ -33,6 +33,7 @@
 
     const perm = detail.permitted_actions || {};
     const stages = detail.stages || [];
+    const failedStage = stages.find(function (s) { return s.status === 'failed'; }) || null;
     const selStage = stages.find(function (s) { return s.stage_id === st.selectedStageId; }) || stages.find(function (s) { return s.stage_id === detail.current_stage_id; }) || stages[0];
     const delivery = detail.final_delivery_report;
 
@@ -59,7 +60,7 @@
         '<section class="wb-panel p-4 space-y-3 mt-4">' +
         '<div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">' +
         '<div><h2 class="text-sm font-semibold text-white">' + escapeHtml(selStage.name) + '</h2><p class="text-xs text-slate-400">' + escapeHtml(selStage.description || selStage.stage_id) + '</p></div>' +
-        '<div class="flex items-center gap-2">' + statusBadgeHtml(selStage.status) + (selStage.assigned_agent_id ? '<span class="wb-badge wb-badge-info">' + escapeHtml(selStage.assigned_agent_id) + '</span>' : '') + '</div>' +
+        '<div class="flex items-center gap-2">' + statusBadgeHtml(selStage.status) + (selStage.assigned_agent_id ? '<span class="wb-badge wb-badge-info">' + escapeHtml(selStage.assigned_agent_id) + '</span>' : '') + (selStage.status === 'failed' ? '<button type="button" id="wb-stage-retry" class="wb-btn wb-btn-primary py-1 px-2 text-[11px]"><i class="fa-solid fa-rotate-right text-[10px]"></i>Retry Failed Stage</button>' : '') + '</div>' +
         '</div>' +
         '<div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">' +
         '<div><div class="text-[10px] uppercase text-slate-400 mb-1">Work Items (' + (selStage.work_items || []).length + ')</div>' +
@@ -99,10 +100,14 @@
       const bStart = document.getElementById('wb-wf-start');
       const bPause = document.getElementById('wb-wf-pause');
       const bResume = document.getElementById('wb-wf-resume');
+      const bRetry = document.getElementById('wb-wf-retry');
+      const bStageRetry = document.getElementById('wb-stage-retry');
       const bCancel = document.getElementById('wb-wf-cancel');
       if (bStart) bStart.onclick = function () { actions.workflowAction(detail.workflow_id, 'start'); };
       if (bPause) bPause.onclick = function () { actions.workflowAction(detail.workflow_id, 'pause'); };
       if (bResume) bResume.onclick = function () { actions.workflowAction(detail.workflow_id, 'resume'); };
+      if (bRetry && failedStage) bRetry.onclick = function () { actions.retryStage(detail.workflow_id, failedStage.stage_id); };
+      if (bStageRetry && selStage) bStageRetry.onclick = function () { actions.retryStage(detail.workflow_id, selStage.stage_id); };
       if (bCancel) bCancel.onclick = function () { actions.workflowAction(detail.workflow_id, 'cancel'); };
     }, 0);
 
@@ -114,6 +119,7 @@
       '<button type="button" id="wb-wf-start" class="wb-btn wb-btn-primary"' + (perm.start ? '' : ' disabled') + '><i class="fa-solid fa-play text-[10px]"></i>Start</button>' +
       '<button type="button" id="wb-wf-pause" class="wb-btn"' + (perm.pause ? '' : ' disabled') + '><i class="fa-solid fa-pause text-[10px]"></i>Pause</button>' +
       '<button type="button" id="wb-wf-resume" class="wb-btn wb-btn-success"' + (perm.resume ? '' : ' disabled') + '><i class="fa-solid fa-forward-step text-[10px]"></i>Resume</button>' +
+      '<button type="button" id="wb-wf-retry" class="wb-btn wb-btn-primary"' + (perm.retry_failed_stage && failedStage ? '' : ' disabled') + '><i class="fa-solid fa-rotate-right text-[10px]"></i>Retry Failed Stage</button>' +
       '<button type="button" id="wb-wf-cancel" class="wb-btn wb-btn-danger"' + (perm.cancel ? '' : ' disabled') + '><i class="fa-solid fa-stop text-[10px]"></i>Cancel</button>' +
       '</div></div>' +
       (detail.failure_reason ? '<div class="wb-panel p-2.5 mb-3 border-red-500/40 bg-red-950/20 text-xs text-red-200 font-mono">Failure: ' + escapeHtml(detail.failure_reason) + '</div>' : '') +
@@ -144,20 +150,61 @@
       })
       .join('');
 
+    function formatPermissionSummary(agentObj) {
+      if (agentObj.permission_summary) return String(agentObj.permission_summary);
+      const prof = agentObj.permission_profile;
+      if (prof && typeof prof === 'object') {
+        const mode = prof.read_only ? 'Read-only' : 'Scoped read/write';
+        const cats = Array.isArray(prof.allowed_categories) && prof.allowed_categories.length
+          ? ' · ' + prof.allowed_categories.join(', ')
+          : '';
+        return (prof.profile_name ? prof.profile_name + ' · ' : '') + mode + cats;
+      }
+      return String(prof || agentObj.tool_policy_profile || 'scoped');
+    }
+
+    function formatExecutionProviderModel(ex) {
+      const reqStr = (ex.requested_provider || '—') + '/' + (ex.requested_model || '—');
+      const actStr = (ex.actual_provider || '—') + '/' + (ex.actual_model || '—');
+      if (ex.actual_provider || ex.actual_model) {
+        if ((ex.requested_provider || ex.requested_model) && reqStr !== actStr) {
+          return reqStr + ' → ' + actStr;
+        }
+        return actStr;
+      }
+      return reqStr;
+    }
+
     let detailHtml = '';
     if (selectedDetail) {
       const execs = selectedDetail.executions || [];
+      const profObj = selectedDetail.permission_profile && typeof selectedDetail.permission_profile === 'object'
+        ? selectedDetail.permission_profile
+        : null;
+      const capBadges = profObj
+        ? '<span class="wb-badge ' + (profObj.read_only ? 'wb-badge-info' : 'wb-badge-warn') + '">' + (profObj.read_only ? 'read-only' : 'scoped write') + '</span>' +
+          (profObj.allowed_categories || []).map(function (c) { return '<span class="wb-badge">' + escapeHtml(c) + '</span>'; }).join('')
+        : '';
+      const routingStr = (selectedDetail.effective_provider || 'groq') + ' / ' + (selectedDetail.effective_model || 'openai/gpt-oss-120b');
       detailHtml =
         '<section class="wb-panel p-4 mt-4 space-y-3">' +
         '<div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">' +
-        '<div><h2 class="text-sm font-semibold text-white">' + escapeHtml(selectedDetail.name) + '</h2><div class="text-[11px] font-mono text-slate-400">' + escapeHtml(selectedDetail.agent_id) + ' &middot; Permission Category: ' + escapeHtml(selectedDetail.permission_profile || selectedDetail.tool_policy_profile || 'scoped') + '</div></div>' +
+        '<div><h2 class="text-sm font-semibold text-white">' + escapeHtml(selectedDetail.name) + '</h2>' +
+        '<div class="text-[11px] font-mono text-slate-400">' + escapeHtml(selectedDetail.agent_id) + ' &middot; Permission Profile: ' + escapeHtml(formatPermissionSummary(selectedDetail)) + '</div>' +
+        '<div class="flex flex-wrap items-center gap-1.5 mt-1">' + capBadges + '<span class="wb-badge wb-badge-success">Default Routing: ' + escapeHtml(routingStr) + '</span></div></div>' +
         statusBadgeHtml(selectedDetail.current_state) +
         '</div>' +
         '<div class="text-xs text-slate-400 font-mono">Input Contract: ' + escapeHtml(selectedDetail.input_schema_name || 'structured') + ' &rarr; Output Contract: ' + escapeHtml(selectedDetail.output_schema_name || 'structured') + ' &middot; Prompts &amp; credentials intentionally redacted.</div>' +
-        '<div class="wb-table-wrap"><table class="wb-table"><thead><tr><th>Execution ID</th><th>Workflow</th><th>Status</th><th>Provider / Model</th><th>Duration</th></tr></thead><tbody>' +
+        '<div class="wb-table-wrap"><table class="wb-table"><thead><tr><th>Execution ID</th><th>Workflow</th><th>Status</th><th>Provider / Model</th><th>Tokens</th><th>Diagnostics</th><th>Duration</th></tr></thead><tbody>' +
         (execs.slice(0, 12).map(function (ex) {
-          return '<tr><td class="font-mono text-[11px]">' + escapeHtml(ex.execution_id) + '</td><td class="font-mono text-[11px] text-sky-300">' + escapeHtml(ex.workflow_id || '—') + '</td><td>' + statusBadgeHtml(ex.status) + '</td><td class="font-mono text-[11px]">' + escapeHtml((ex.actual_provider || '—') + '/' + (ex.actual_model || '—')) + '</td><td class="font-mono text-[11px]">' + escapeHtml(formatDurationMs(ex.duration_ms)) + '</td></tr>';
-        }).join('') || '<tr><td colspan="5" class="text-center py-4 text-slate-500">No executions persisted yet for this specialist.</td></tr>') +
+          const tokStr = ex.total_tokens !== null && ex.total_tokens !== undefined ? String(ex.total_tokens) : '—';
+          const diagParts = [];
+          if (ex.timeout_stage) diagParts.push('timeout:' + ex.timeout_stage);
+          if (ex.error_category) diagParts.push(ex.error_category);
+          if (ex.http_status) diagParts.push('HTTP ' + ex.http_status);
+          if (ex.retry_count) diagParts.push('retries:' + ex.retry_count);
+          return '<tr><td class="font-mono text-[11px]">' + escapeHtml(ex.execution_id) + '</td><td class="font-mono text-[11px] text-sky-300">' + escapeHtml(ex.workflow_id || '—') + '</td><td>' + statusBadgeHtml(ex.status) + '</td><td class="font-mono text-[11px]">' + escapeHtml(formatExecutionProviderModel(ex)) + '</td><td class="font-mono text-[11px]">' + escapeHtml(tokStr) + '</td><td class="font-mono text-[10.5px] text-slate-400">' + escapeHtml(diagParts.join(' · ') || '—') + '</td><td class="font-mono text-[11px]">' + escapeHtml(formatDurationMs(ex.duration_ms)) + '</td></tr>';
+        }).join('') || '<tr><td colspan="7" class="text-center py-4 text-slate-500">No executions persisted yet for this specialist.</td></tr>') +
         '</tbody></table></div></section>';
     }
 
@@ -469,28 +516,68 @@
   }
 
   function renderSettingsView(settingsData, actions) {
-    const { escapeHtml } = global.TorqAPI;
+    const { escapeHtml, statusBadgeHtml } = global.TorqAPI;
     const cfg = (settingsData && settingsData.settings) || {};
+    const providers = (settingsData && settingsData.providers) || [];
+    const lastTest = (settingsData && settingsData.lastProviderTest) || null;
+
+    const providerRows = providers.map(function (p) {
+      return (
+        '<tr>' +
+        '<td class="font-mono text-xs text-white">' + escapeHtml(p.priority_rank) + '. ' + escapeHtml(p.provider) + (p.is_primary ? ' <span class="wb-badge wb-badge-success">PRIMARY</span>' : '') + '</td>' +
+        '<td class="font-mono text-[11px] text-sky-300">' + escapeHtml(p.active_model) + '</td>' +
+        '<td class="text-xs">' + (p.configured ? '<span class="wb-badge wb-badge-success">Configured</span>' : '<span class="wb-badge wb-badge-warn">Not Configured</span>') + ' <span class="font-mono text-[10.5px] text-slate-400">' + escapeHtml(p.credential_status) + '</span></td>' +
+        '<td class="font-mono text-[11px]">' + escapeHtml(p.timeout_seconds) + 's</td>' +
+        '<td class="text-right space-x-1">' +
+        '<button type="button" data-test-provider="' + escapeHtml(p.provider) + '" class="wb-btn py-1 px-2 text-[11px]">Test Provider</button>' +
+        '</td></tr>'
+      );
+    }).join('');
+
     const cfgRows = Object.keys(cfg).sort().map(function (k) {
       return '<tr><td class="font-mono text-[11px] text-sky-300">' + escapeHtml(k) + '</td><td class="font-mono text-[11px] text-slate-200">' + escapeHtml(JSON.stringify(cfg[k])) + '</td></tr>';
     }).join('');
+
+    const testBanner = lastTest
+      ? '<div class="wb-panel p-3 border ' + (lastTest.ok ? 'border-emerald-500/40 bg-emerald-950/20' : 'border-amber-500/40 bg-amber-950/20') + ' text-xs font-mono">' +
+        '<div><strong>Provider Test (' + escapeHtml(lastTest.provider) + '):</strong> ' + (lastTest.ok ? 'PASS' : 'FAILED') + ' &middot; Model: ' + escapeHtml(lastTest.actual_model || lastTest.model || '—') + (lastTest.latency_ms ? ' &middot; Latency: ' + escapeHtml(lastTest.latency_ms) + 'ms' : '') + (lastTest.http_status ? ' &middot; HTTP ' + escapeHtml(lastTest.http_status) : '') + '</div>' +
+        (lastTest.error ? '<div class="text-red-300 mt-1">' + escapeHtml(lastTest.error) + '</div>' : '') +
+        (lastTest.rate_limit ? '<div class="text-slate-300 mt-1">Rate limit headers: ' + escapeHtml(JSON.stringify(lastTest.rate_limit)) + '</div>' : '') +
+        '</div>'
+      : '';
 
     setTimeout(function () {
       const recBtn = document.getElementById('wb-settings-recover');
       if (recBtn) recBtn.onclick = actions.recoverWorkflows;
       const legBtn = document.getElementById('wb-settings-legacy-diag');
       if (legBtn && typeof global.openConfigModal === 'function') legBtn.onclick = global.openConfigModal;
+      document.querySelectorAll('[data-test-provider]').forEach(function (el) {
+        el.onclick = function () { actions.testProvider(el.getAttribute('data-test-provider')); };
+      });
+      const primSel = document.getElementById('wb-settings-primary-provider');
+      if (primSel) primSel.onchange = function () { actions.setPrimaryProvider(primSel.value); };
     }, 0);
+
+    const curOrder = Array.isArray(cfg.model_provider_order) ? cfg.model_provider_order : ['groq', 'gemini', 'ollama'];
+    const curPrimary = curOrder[0] || 'groq';
 
     return (
       '<div class="wb-scroll space-y-4">' +
       '<div class="flex flex-wrap items-center justify-between gap-2">' +
-      '<div><h1 class="text-base font-semibold text-white">Studio Settings &amp; Recovery</h1><p class="text-xs text-slate-400">Redacted non-secret runtime settings from <span class="font-mono">StudioSettings</span>.</p></div>' +
-      '<div class="flex gap-2">' +
+      '<div><h1 class="text-base font-semibold text-white">Studio Settings &amp; Provider Routing</h1><p class="text-xs text-slate-400">Groq-first model routing, execution budgets &amp; non-secret runtime settings from <span class="font-mono">StudioSettings</span>.</p></div>' +
+      '<div class="flex flex-wrap items-center gap-2">' +
+      '<label for="wb-settings-primary-provider" class="text-xs text-slate-300 font-mono">Primary:</label>' +
+      '<select id="wb-settings-primary-provider" class="wb-select text-xs font-mono">' +
+      '<option value="groq"' + (curPrimary === 'groq' ? ' selected' : '') + '>groq (default)</option>' +
+      '<option value="gemini"' + (curPrimary === 'gemini' ? ' selected' : '') + '>gemini (secondary)</option>' +
+      '<option value="ollama"' + (curPrimary === 'ollama' ? ' selected' : '') + '>ollama (local offline)</option>' +
+      '</select>' +
       '<button type="button" id="wb-settings-recover" class="wb-btn"><i class="fa-solid fa-rotate text-[11px]"></i>Run Startup Recovery Check</button>' +
       '<button type="button" id="wb-settings-legacy-diag" class="wb-btn">Provider &amp; Offline Settings</button>' +
       '</div></div>' +
-      '<section class="wb-panel overflow-hidden"><div class="wb-panel-header"><span>Configuration (Secrets Redacted)</span></div><div class="wb-table-wrap"><table class="wb-table"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>' + cfgRows + '</tbody></table></div></section>' +
+      testBanner +
+      '<section class="wb-panel overflow-hidden"><div class="wb-panel-header"><span>Provider Priority Order &amp; Readiness (Secrets Masked)</span></div><div class="wb-table-wrap"><table class="wb-table"><thead><tr><th>Provider</th><th>Model</th><th>Credential Status</th><th>Timeout</th><th class="text-right">Action</th></tr></thead><tbody>' + providerRows + '</tbody></table></div></section>' +
+      '<section class="wb-panel overflow-hidden"><div class="wb-panel-header"><span>Runtime Budgets &amp; Configuration (Secrets Redacted)</span></div><div class="wb-table-wrap"><table class="wb-table"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>' + cfgRows + '</tbody></table></div></section>' +
       '<section class="wb-panel p-4 text-xs space-y-1.5">' +
       '<div class="font-semibold text-white mb-1">Supported Keyboard Shortcuts</div>' +
       '<div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 font-mono text-[11px] text-slate-300">' +

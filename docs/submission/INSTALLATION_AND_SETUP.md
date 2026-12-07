@@ -57,19 +57,22 @@ All variable names match `Settings` (`src/torq_code/config/__init__.py`) and `St
 | `ALLOW_CLOUD_INFERENCE` | bool | `false` | Opt-in gate for Gemini/Groq API egress | No | Dynamic (`_resolve_live_settings` in UI) / App restart for CLI |
 | `ALLOW_CLOUD_CODE_CONTEXT` | bool | `false` | Opt-in gate for sending workspace code context to cloud models | No | Same as above |
 | `ALLOW_PAID_PROVIDERS` | bool | `false` | Free-tier safety warning guard | No | Yes |
-| `MODEL_PROVIDER_ORDER` | list/csv | `gemini,groq,ollama` | Valid: `gemini`, `groq`, `ollama` | No | Yes |
-| `GEMINI_API_KEY` | str\|None | `None` | Google Gemini key (`repr=False`, masked) | **Yes** | Yes |
+| `MODEL_PROVIDER_ORDER` | list/csv | `groq,gemini,ollama` | Valid: `groq` (primary), `gemini` (secondary), `ollama` (local) | No | Yes |
+| `GROQ_API_KEY` | str\|None | `None` | Primary Groq key (`openai/gpt-oss-120b`, masked) | **Yes** | Yes |
+| `GROQ_MODEL` | str | `openai/gpt-oss-120b` | Primary Groq model ID | No | Yes |
+| `GROQ_QWEN_API_KEY` | str\|None | `None` | Optional secondary Groq Qwen key (masked) | **Yes** | Yes |
+| `GROQ_QWEN_MODEL` | str | `qwen/qwen3.8-27b` | Optional coding/review Groq model ID | No | Yes |
+| `GEMINI_API_KEY` | str\|None | `None` | Optional Google Gemini secondary key (`repr=False`, masked) | **Yes** | Yes |
 | `GEMINI_MODEL` | str | `gemini-3.8-flash` | Gemini model identifier | No | Yes |
 | `GEMINI_THINKING_LEVEL` | enum | `MEDIUM` | `LOW`, `MEDIUM`, `HIGH` | No | Yes |
-| `GROQ_API_KEY` | str\|None | `None` | Groq key (`openai/gpt-oss-120b`, masked) | **Yes** | Yes |
-| `GROQ_MODEL` | str | `openai/gpt-oss-120b` | Primary Groq model ID | No | Yes |
-| `GROQ_QWEN_API_KEY` | str\|None | `None` | Secondary Groq Qwen key (masked) | **Yes** | Yes |
-| `GROQ_QWEN_MODEL` | str | `qwen/qwen3.8-27b` | Secondary Groq model ID | No | Yes |
 | `OLLAMA_BASE_URL` | str | `http://localhost:11434` | Local Ollama endpoint | No | Yes |
 | `OLLAMA_MODEL` | str | `qwen2.5-coder:7b` | Local Ollama model tag | No | Yes |
 | `MAX_AGENT_ITERATIONS` | int | `10` | `1 .. 100` (legacy `torq` loop) | No | Yes |
 | `MAX_REPAIR_ATTEMPTS` | int | `3` | `0 .. 20` | No | Yes |
-| `MODEL_REQUEST_TIMEOUT_SECONDS` | int | `90` | `5 .. 600` seconds | No | Yes |
+| `MODEL_REQUEST_TIMEOUT_SECONDS` | int | `180` | `5 .. 1800` seconds global per-request timeout | No | Yes |
+| `GROQ_REQUEST_TIMEOUT_SECONDS` | int | `180` | `5 .. 1800` seconds Groq timeout | No | Yes |
+| `GEMINI_REQUEST_TIMEOUT_SECONDS` | int | `180` | `5 .. 1800` seconds Gemini timeout | No | Yes |
+| `OLLAMA_REQUEST_TIMEOUT_SECONDS` | int | `300` | `5 .. 1800` seconds Ollama local timeout | No | Yes |
 | `TOOL_TIMEOUT_SECONDS` | int | `60` | `5 .. 300` seconds | No | Yes |
 | `MAX_TOOL_RESULT_BYTES` | int | `51200` | `>= 1024` bytes | No | Yes |
 | `MAX_FILE_READ_BYTES` | int | `102400` | `>= 1024` bytes | No | Yes |
@@ -78,10 +81,16 @@ All variable names match `Settings` (`src/torq_code/config/__init__.py`) and `St
 | `STUDIO_LOG_DIR` | Path\|None | `~/.torq/logs` | Redacted structured JSON/text log dir | No | Yes |
 | `WORKSPACE_PROJECTS_FILE` | Path\|None | `~/.torq/projects.json` | Persisted workspace UI quick-switch list | No | Yes |
 | `ARTIFACT_STORAGE_RELPATH` | str | `.torq/artifacts` | Workspace-relative export path (no `..` or absolute paths) | No | Yes |
-| `MAX_WORKFLOW_STEPS` | int | `50` | `1 .. 500` | No | Yes |
+| `MAX_WORKFLOW_STEPS` | int | `150` | `1 .. 1000` | No | Yes |
 | `MAX_WORKFLOW_RETRIES` | int | `3` | `0 .. 20` | No | Yes |
-| `AGENT_EXECUTION_TIMEOUT_SECONDS` | int | `300` | `10 .. 3600` seconds | No | Yes |
-| `STUDIO_MAX_AGENT_ITERATIONS` | int | `15` | `1 .. 100` | No | Yes |
+| `WORKFLOW_STAGE_TIMEOUT_SECONDS` | int | `1800` | `30 .. 7200` seconds stage execution cap | No | Yes |
+| `AGENT_EXECUTION_TIMEOUT_SECONDS` | int | `900` | `10 .. 3600` seconds per agent invocation | No | Yes |
+| `STUDIO_MAX_AGENT_ITERATIONS` | int | `25` | `1 .. 100` | No | Yes |
+| `MAX_TOOL_CALLS_PER_EXECUTION` | int | `60` | `0 .. 200` | No | Yes |
+| `MAX_MODEL_RETRY_ATTEMPTS` | int | `3` | `0 .. 10` per provider | No | Yes |
+| `STUDIO_SCHEMA_REPAIR_ATTEMPTS` | int | `1` | `0 .. 3` structured JSON repair tries | No | Yes |
+| `MAX_DEVELOPER_CORRECTION_CYCLES` | int | `2` | `0 .. 10` developer self-correction loops | No | Yes |
+| `MAX_APPLIED_CHANGESETS_PER_TASK` | int | `3` | `1 .. 10` changesets per task | No | Yes |
 | `ENABLE_WORKFLOW_RECOVERY` | bool | `true` | Enable interrupted workflow detection | No | Yes |
 | `STUDIO_LOG_LEVEL` | str | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` | No | Yes |
 | `CONCURRENCY_ENABLED` | bool | `true` | Global Phase 8 parallelism enable switch | No | Yes |

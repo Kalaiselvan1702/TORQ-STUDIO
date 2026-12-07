@@ -1440,6 +1440,18 @@ class DeveloperExecutionManager:
             ),
             errors=[{"code": status.value, "message": f} for f in failures],
             output_preview=summary[:500],
+            attempt_id=getattr(model_res, "attempt_id", None),
+            attempt_order=int(getattr(model_res, "attempt_order", 1) or 1),
+            prompt_tokens=getattr(model_res, "prompt_tokens", None),
+            completion_tokens=getattr(model_res, "completion_tokens", None),
+            total_tokens=getattr(model_res, "total_tokens", None),
+            timeout_stage=getattr(model_res, "timeout_stage", None),
+            error_category=getattr(model_res, "error_category", None),
+            http_status=getattr(model_res, "http_status", None),
+            retry_count=int(getattr(model_res, "retry_count", 0) or 0),
+            rate_limit=getattr(model_res, "rate_limit", None),
+            failover_history=getattr(model_res, "failover_history", None),
+            timing_breakdown=getattr(model_res, "timing_breakdown", None),
         )
 
         final_event = (

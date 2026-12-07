@@ -48,4 +48,16 @@ Open **Execution Monitor** (`Alt+8`) during multi-task builds:
 - Displays configured vs observed capacity (`Concurrency Mode`, `Configured Dev Cap`, `Active Developers`, `Available Slots`, `Active Leases`).
 - Lists isolated Git worktrees (`wt-*` under `~/.torq/worktrees/`), active worker heartbeats, and file ownership claims.
 - If concurrent tasks target overlapping paths or a user edits a file mid-run, `ConflictDetector` blocks integration (`Conflict Reports`) so no work is silently overwritten.
-- Open **Activity Timeline** (`Alt+9`) for live SSE events and **Settings** (`Alt+0`) for redacted configuration and `Run Startup Recovery Check`.
+- Open **Activity Timeline** (`Alt+9`) for live SSE events and **Settings** (`Alt+0`) for Groq-first provider routing controls, `Test Provider`, redacted runtime configuration, and `Run Startup Recovery Check`.
+
+---
+
+## 5. Retrying Failed Stages & Testing Providers
+
+- **UI Failed-Stage Retry:** On **Workflows**, when a stage enters `failed`, click **`Retry Failed Stage`** (toolbar or stage inspector). `WorkflowEngine` increments the stage `retry_count`, resets downstream `blocked` stages back to `pending`, preserves previous failed execution records (`agent_executions`), and resumes from the failed stage.
+- **CLI Failed-Stage Retry & Diagnostics:**
+  ```powershell
+  torq-studio doctor
+  torq-studio provider-test --provider groq
+  torq-studio workflow retry <workflow_id> <stage_id> --wait
+  ```

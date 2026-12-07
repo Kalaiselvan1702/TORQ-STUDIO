@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 import uuid
 from typing import TYPE_CHECKING
 
+from torq_studio.config import StudioSettings
 from torq_studio.errors import WorkflowError, WorkflowTransitionError
 from torq_studio.orchestration.dependency_resolver import TaskDependencyResolver
 from torq_studio.orchestration.events import (
@@ -13,6 +16,8 @@ from torq_studio.orchestration.events import (
     EVENT_STAGE_BLOCKED,
     EVENT_STAGE_COMPLETED,
     EVENT_STAGE_FAILED,
+    EVENT_STAGE_RETRIED,
+    EVENT_STAGE_RETRY_REQUESTED,
     EVENT_STAGE_STARTED,
     EVENT_WORK_ITEM_COMPLETED,
     EVENT_WORK_ITEM_FAILED,
@@ -46,8 +51,6 @@ from torq_studio.runtime.contracts import AgentContextItem, AgentStatus
 from torq_studio.runtime.executor import ExecutionCancelledError
 
 if TYPE_CHECKING:
-    import asyncio
-
     from torq_studio.concurrency.controller import ConcurrencyController
     from torq_studio.development.execution_manager import DeveloperExecutionManager
     from torq_studio.orchestration.approval_manager import ApprovalManager
@@ -73,6 +76,7 @@ class WorkflowEngine:
         quality_coordinator: QualityWorkflowCoordinator | None = None,
         composition_service: WorkflowCompositionService | None = None,
         concurrency_controller: ConcurrencyController | None = None,
+        settings: StudioSettings | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
@@ -83,6 +87,7 @@ class WorkflowEngine:
         self._quality_coordinator = quality_coordinator
         self._composition_service = composition_service
         self._concurrency_controller = concurrency_controller
+        self._settings = settings or StudioSettings()
         self._pause_flags: set[str] = set()
 
     def _get_composition_service(self) -> WorkflowCompositionService:
@@ -680,7 +685,25 @@ class WorkflowEngine:
             elif apr.status == ApprovalStatus.APPROVED:
                 change_feedback.pop(apr.stage_id, None)
 
+        step_count = 0
+        max_steps = int(getattr(self._settings, "max_workflow_steps", 150) or 150)
+        stage_timeout_limit = float(
+            getattr(self._settings, "workflow_stage_timeout_seconds", 1800) or 1800
+        )
+
         while True:
+            step_count += 1
+            if step_count > max_steps:
+                err_text = f"Workflow '{workflow_id}' exceeded max_workflow_steps ({max_steps})."
+                run.failure_reason = err_text
+                return self._transition_run(
+                    run,
+                    WorkflowStatus.FAILED,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason=err_text,
+                    event_type=EVENT_WORKFLOW_FAILED,
+                )
             if cancellation_event is not None and cancellation_event.is_set():
                 return self.cancel_workflow(
                     workflow_id,
@@ -748,6 +771,8 @@ class WorkflowEngine:
                     reason="stage execution started",
                     event_type=EVENT_STAGE_STARTED,
                 )
+
+            stage_deadline = time.monotonic() + stage_timeout_limit
 
             stage_items = self._store.get_work_items(workflow_id, active_stage.stage_id)
             tmpl = run.metadata.get("workflow_template")
@@ -1262,13 +1287,52 @@ class WorkflowEngine:
                     )
 
                 try:
-                    exec_res = await self._scheduler.execute_work_item(
-                        dispatch_item,
-                        project_id=project.project_id,
-                        workspace_root=project.workspace_root,
-                        stage_items=stage_items,
-                        context_items=context_items,
-                        cancellation_event=cancellation_event,
+                    remaining_stage_timeout = max(0.1, stage_deadline - time.monotonic())
+                    exec_res = await asyncio.wait_for(
+                        self._scheduler.execute_work_item(
+                            dispatch_item,
+                            project_id=project.project_id,
+                            workspace_root=project.workspace_root,
+                            stage_items=stage_items,
+                            context_items=context_items,
+                            cancellation_event=cancellation_event,
+                        ),
+                        timeout=remaining_stage_timeout,
+                    )
+                except TimeoutError as exc:
+                    timeout_msg = (
+                        f"Workflow stage '{active_stage.stage_id}' exceeded stage timeout "
+                        f"of {stage_timeout_limit:g}s."
+                    )
+                    self._transition_work_item(
+                        next_item,
+                        project.project_id,
+                        WorkItemStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=timeout_msg,
+                        event_type=EVENT_WORK_ITEM_FAILED,
+                    )
+                    self._transition_stage(
+                        active_stage,
+                        project.project_id,
+                        StageStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=timeout_msg,
+                        event_type=EVENT_STAGE_FAILED,
+                    )
+                    self._block_dependent_stages(
+                        workflow_id, project.project_id, active_stage.stage_id
+                    )
+                    run.failure_reason = timeout_msg
+                    return self._transition_run(
+                        run,
+                        WorkflowStatus.FAILED,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=timeout_msg,
+                        event_type=EVENT_WORKFLOW_FAILED,
                     )
                 except Exception as exc:
                     self._transition_work_item(
@@ -1468,6 +1532,147 @@ class WorkflowEngine:
                     )
                     blocked_ids.add(st.stage_id)
                     changed = True
+
+    def retry_failed_stage(
+        self,
+        workflow_id: str,
+        stage_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "user",
+        reason: str | None = None,
+    ) -> tuple[WorkflowRun, WorkflowStage]:
+        """Safely reset a failed stage & unblock downstream stages without deleting history."""
+        run = self._require_run(workflow_id)
+        if run.status in {WorkflowStatus.COMPLETED, WorkflowStatus.CANCELLED}:
+            raise WorkflowTransitionError(
+                f"Cannot retry stage '{stage_id}' on terminal workflow '{workflow_id}' "
+                f"in state '{run.status.value}'.",
+                workflow_id=workflow_id,
+                from_state=run.status.value,
+                to_state=WorkflowStatus.READY.value,
+            )
+
+        stages = self._store.get_stages(workflow_id)
+        target_stage = next((st for st in stages if st.stage_id == stage_id), None)
+        if target_stage is None:
+            raise WorkflowError(
+                f"Stage '{stage_id}' not found on workflow '{workflow_id}'.",
+                workflow_id=workflow_id,
+                stage=stage_id,
+                safe_detail="stage not found",
+            )
+        if target_stage.status != StageStatus.FAILED:
+            raise WorkflowTransitionError(
+                f"Stage '{stage_id}' is in state '{target_stage.status.value}', not 'failed'.",
+                workflow_id=workflow_id,
+                from_state=target_stage.status.value,
+                to_state=StageStatus.READY.value,
+            )
+
+        # Reject retry if a human explicitly REJECTED the stage gate
+        for apr in self._approvals.get_approval_history(workflow_id):
+            if apr.stage_id == stage_id and apr.status == ApprovalStatus.REJECTED:
+                raise WorkflowTransitionError(
+                    f"Stage '{stage_id}' was rejected by human approval '{apr.approval_id}' "
+                    "and cannot be retried without creating a new workflow.",
+                    workflow_id=workflow_id,
+                    from_state=StageStatus.FAILED.value,
+                    to_state=StageStatus.READY.value,
+                )
+
+        max_retries = int(getattr(self._settings, "max_workflow_retries", 3) or 3)
+        if target_stage.retry_count >= max_retries:
+            raise WorkflowTransitionError(
+                f"Stage '{stage_id}' exceeded maximum bounded retries "
+                f"({target_stage.retry_count}/{max_retries}).",
+                workflow_id=workflow_id,
+                from_state=StageStatus.FAILED.value,
+                to_state=StageStatus.READY.value,
+            )
+
+        retry_reason = reason or f"manual retry of failed stage '{stage_id}'"
+        previous_failure = run.failure_reason
+        self._events.emit(
+            workflow_id=workflow_id,
+            project_id=run.project_id,
+            stage_id=stage_id,
+            event_type=EVENT_STAGE_RETRY_REQUESTED,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            safe_metadata={
+                "retry_attempt": target_stage.retry_count + 1,
+                "max_workflow_retries": max_retries,
+                "previous_failure": previous_failure,
+            },
+            message=f"Retry requested for failed stage '{stage_id}'",
+        )
+
+        # Reset stage failed -> ready (increment retry_count, preserve artifacts/executions)
+        target_stage.retry_count += 1
+        target_stage.completed_at = None
+        target_stage = self._transition_stage(
+            target_stage,
+            run.project_id,
+            StageStatus.READY,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            reason=retry_reason,
+            event_type=EVENT_STAGE_RETRIED,
+        )
+
+        # Reset FAILED / BLOCKED work items in target stage cleanly
+        for wi in self._store.get_work_items(workflow_id, stage_id):
+            if wi.status == WorkItemStatus.FAILED:
+                wi.retry_count += 1
+                wi.completed_at = None
+                self._transition_work_item(
+                    wi,
+                    run.project_id,
+                    WorkItemStatus.READY,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=retry_reason,
+                    event_type=EVENT_WORK_ITEM_READY,
+                )
+            elif wi.status == WorkItemStatus.BLOCKED:
+                wi.completed_at = None
+                self._transition_work_item(
+                    wi,
+                    run.project_id,
+                    WorkItemStatus.PENDING,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=f"unblocked for stage retry '{stage_id}'",
+                )
+
+        # Unblock downstream stages that were blocked due to this failed stage
+        for st in stages:
+            if st.stage_id != stage_id and st.status == StageStatus.BLOCKED:
+                st.completed_at = None
+                self._transition_stage(
+                    st,
+                    run.project_id,
+                    StageStatus.PENDING,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    reason=f"unblocked after stage '{stage_id}' retry",
+                )
+
+        run.failure_reason = None
+        run.completed_at = None
+        run.current_stage_id = stage_id
+        if run.status == WorkflowStatus.FAILED:
+            run = self._transition_run(
+                run,
+                WorkflowStatus.READY,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                reason=retry_reason,
+            )
+        else:
+            run = self._store.update_workflow_run(run)
+        return run, target_stage
 
     def pause_workflow(
         self,
