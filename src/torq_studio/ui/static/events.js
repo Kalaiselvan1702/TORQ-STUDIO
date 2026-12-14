@@ -1,4 +1,4 @@
-/* Reusable SSE Live Event Client with Reconnect, Deduplication & Bounded Polling Fallback */
+/* Reusable SSE Live Event Client with Reconnect, Workspace Rebinding & Bounded Polling Fallback */
 
 (function (global) {
   'use strict';
@@ -9,6 +9,7 @@
       this.onStatusChange = onStatusChange;
       this.es = null;
       this.workflowFilter = null;
+      this.workspaceRoot = null;
       this.lastEventId = null;
       this.reconnectAttempts = 0;
       this.reconnectTimer = null;
@@ -16,9 +17,10 @@
       this.stopped = false;
     }
 
-    start(workflowId) {
+    start(workflowId, workspaceRoot) {
       this.stopped = false;
       this.workflowFilter = workflowId || null;
+      this.workspaceRoot = workspaceRoot || null;
       this.connect();
     }
 
@@ -29,11 +31,20 @@
       this._setStatus('disconnected');
     }
 
-    setWorkflowFilter(workflowId) {
-      const next = workflowId || null;
-      if (this.workflowFilter === next && this.es) return;
-      this.workflowFilter = next;
+    setContext(opts) {
+      const nextWf = (opts && opts.workflowId) || null;
+      const nextWs = (opts && opts.workspaceRoot) || null;
+      const changed = this.workflowFilter !== nextWf || this.workspaceRoot !== nextWs;
+      if (!changed && this.es) return;
+      this.workflowFilter = nextWf;
+      this.workspaceRoot = nextWs;
+      this.lastEventId = null;
+      this.reconnectAttempts = 0;
       if (!this.stopped) this.connect();
+    }
+
+    setWorkflowFilter(workflowId) {
+      this.setContext({ workflowId: workflowId, workspaceRoot: this.workspaceRoot });
     }
 
     _clearTimers() {
@@ -63,6 +74,7 @@
     _buildUrl() {
       const params = new URLSearchParams();
       if (this.workflowFilter) params.set('workflow_id', this.workflowFilter);
+      if (this.workspaceRoot) params.set('workspace_root', this.workspaceRoot);
       if (this.lastEventId) params.set('last_event_id', this.lastEventId);
       const qs = params.toString();
       return '/api/studio/events/stream' + (qs ? '?' + qs : '');
@@ -126,10 +138,13 @@
       const self = this;
       async function pollOnce() {
         try {
-          const url =
-            '/api/studio/events?limit=25' +
-            (self.workflowFilter ? '&workflow_id=' + encodeURIComponent(self.workflowFilter) : '');
-          const data = await global.TorqAPI.requestJson(url);
+          const params = new URLSearchParams({ limit: '25' });
+          if (self.workflowFilter) params.set('workflow_id', self.workflowFilter);
+          if (self.workspaceRoot) {
+            params.set('scope', 'active');
+            params.set('workspace_root', self.workspaceRoot);
+          }
+          const data = await global.TorqAPI.requestJson('/api/studio/events?' + params.toString());
           const list = (data && data.events) || [];
           for (let i = list.length - 1; i >= 0; i--) {
             const ev = list[i];

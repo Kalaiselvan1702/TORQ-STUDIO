@@ -248,6 +248,9 @@ class GroqProvider(BaseProvider):
                 # 'parsed' separates chain-of-thought into message.reasoning while keeping message.content clean
                 # Note: 'raw' is not supported with tools or json_mode and causes a 400 error.
                 kwargs["reasoning_format"] = "parsed"
+            elif "gpt-oss" in target_model.lower() and not request.tools and kwargs["max_tokens"] <= 256:
+                # Small max_tokens calls (health/smoke checks) need low reasoning effort so tokens reach content
+                kwargs["reasoning_effort"] = "low"
 
             if getattr(request, "response_format_json", False) and not request.tools:
                 kwargs["response_format"] = {"type": "json_object"}
@@ -505,6 +508,28 @@ class GroqProvider(BaseProvider):
                 f"Groq model '{target_model}' unavailable ({error_type})",
                 provider=self.name,
                 http_status=http_status or 404,
+                rate_limit=rate_limit or None,
+            )
+
+        if http_status == 413 or "413" in error_str or "request entity too large" in error_str:
+            retry_after = 60.0
+            if rate_limit.get("retry-after"):
+                try:
+                    retry_after = float(rate_limit["retry-after"])
+                except ValueError:
+                    pass
+            self._record_runtime_state(
+                target_model,
+                "rate_limited",
+                "TPM/request size limit (413)",
+                ttl=min(max(retry_after, 10.0), 120.0),
+            )
+            raise ProviderQuotaError(
+                f"Groq TPM/payload limit exceeded ({error_type})",
+                provider=self.name,
+                retry_after_seconds=retry_after,
+                is_retryable=False,
+                http_status=413,
                 rate_limit=rate_limit or None,
             )
 

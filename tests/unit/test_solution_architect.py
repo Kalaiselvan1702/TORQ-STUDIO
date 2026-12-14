@@ -372,11 +372,17 @@ async def test_solution_architect_succeeds_supports_diagnostic_and_rejects_bad_r
     assert diag.validated_output is not None
     assert diag.validated_output["diagnostic_only"] is True
 
-    # 3. Unknown requirement reference rejected cleanly even after repair attempt
+    # 3. Unknown requirement reference rejected cleanly even after repair attempts
     bad_ref = deepcopy(_valid_arch_output())
     bad_ref["system_components"][0]["related_requirement_ids"] = ["FR-999"]
     gateway.complete = AsyncMock(  # type: ignore[method-assign]
         side_effect=[
+            InferenceResponse(
+                provider="ollama",
+                model="qwen2.5-coder:7b",
+                kind=ResponseKind.FINAL,
+                text=json.dumps(bad_ref),
+            ),
             InferenceResponse(
                 provider="ollama",
                 model="qwen2.5-coder:7b",

@@ -15,6 +15,7 @@ from torq_studio.runtime.contracts import (
     AgentDefinition,
     AgentInvocation,
 )
+from torq_studio.runtime.schema_utils import compact_json_schema, summarize_output_contract
 
 if TYPE_CHECKING:
     from torq_studio.runtime.budget import ExecutionBudget
@@ -132,12 +133,22 @@ class AgentContextBuilder:
                 )
                 lines.append(item.content)
 
+        compact_schema = compact_json_schema(definition.output_schema)
+        checklist = summarize_output_contract(definition.output_schema, max_paths=80)
         lines.extend(
             [
                 "### REQUIRED OUTPUT JSON SCHEMA",
-                "Return ONLY valid JSON matching this schema (no extra unknown fields):",
+                "Return ONLY a single valid JSON object matching this exact schema "
+                "(include every mandatory top-level and nested field; do NOT add unknown fields "
+                "or invent placeholders like 'Sample Project' or 'N/A'):",
+            ]
+        )
+        if checklist:
+            lines.append(checklist)
+        lines.extend(
+            [
                 "```json",
-                json.dumps(definition.output_schema, separators=(",", ":")),
+                json.dumps(compact_schema, separators=(",", ":")),
                 "```",
             ]
         )

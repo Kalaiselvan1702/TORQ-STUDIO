@@ -14,6 +14,10 @@ from torq_studio.errors import (
     WorkflowTransitionError,
     WorkspaceSecurityError,
 )
+from torq_studio.recovery.taxonomy import (
+    StructuredFailureRecord,
+    classify_failure as classify_structured_failure,
+)
 from torq_studio.runtime.budget import BudgetExhaustedError, ExecutionTimeoutError
 from torq_studio.runtime.permissions import ToolAuthorizationError
 from torq_studio.workflows.contracts import ClassifiedFailure, FailureCategory
@@ -21,6 +25,45 @@ from torq_studio.workflows.contracts import ClassifiedFailure, FailureCategory
 
 class FailureClassifier:
     """Classifies exceptions and failure messages without forwarding outages to LLMs."""
+
+    @classmethod
+    def classify_structured(
+        cls,
+        error: BaseException | str,
+        *,
+        project_id: str | None = None,
+        workflow_id: str | None = None,
+        execution_id: str | None = None,
+        stage_id: str | None = None,
+        work_item_id: str | None = None,
+        agent_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        http_status: int | None = None,
+        attempt_count: int = 1,
+        correlation_id: str | None = None,
+        docker_available: bool = True,
+    ) -> StructuredFailureRecord:
+        """Classify a failure using the Phase 2 structured failure taxonomy."""
+        exc = error if isinstance(error, BaseException) else None
+        msg = str(error)
+        if not docker_available and "docker" not in msg.lower():
+            msg = f"Docker daemon unavailable: {msg}"
+        return classify_structured_failure(
+            error=exc,
+            message=msg,
+            project_id=project_id,
+            workflow_id=workflow_id,
+            execution_id=execution_id,
+            stage_id=stage_id,
+            work_item_id=work_item_id,
+            agent_id=agent_id,
+            provider=provider,
+            model=model,
+            http_status=http_status,
+            attempt_count=attempt_count,
+            correlation_id=correlation_id,
+        )
 
     @classmethod
     def classify(

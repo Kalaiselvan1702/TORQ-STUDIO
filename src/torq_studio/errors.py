@@ -47,6 +47,41 @@ class WorkflowTransitionError(WorkflowError):
         self.to_state = to_state
 
 
+class RetryBudgetExhaustedError(WorkflowTransitionError):
+    """Raised when bounded automatic retries are exhausted and manual recovery may be required."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        workflow_id: str | None = None,
+        stage: str | None = None,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        automatic_retries_used: int = 0,
+        max_automatic_retries: int = 3,
+        manual_retries_used: int = 0,
+        max_manual_retries: int = 5,
+        manual_recovery_available: bool = False,
+        recovery_blocked_reason: str | None = None,
+        safe_detail: str | None = "retry budget exhausted",
+    ) -> None:
+        super().__init__(
+            message,
+            workflow_id=workflow_id,
+            from_state=from_state,
+            to_state=to_state,
+            safe_detail=safe_detail,
+        )
+        self.stage = stage
+        self.automatic_retries_used = automatic_retries_used
+        self.max_automatic_retries = max_automatic_retries
+        self.manual_retries_used = manual_retries_used
+        self.max_manual_retries = max_manual_retries
+        self.manual_recovery_available = manual_recovery_available
+        self.recovery_blocked_reason = recovery_blocked_reason
+
+
 class DependencyResolutionError(WorkflowError):
     """Raised when work-item dependencies contain cycles or missing references."""
 
@@ -228,6 +263,7 @@ __all__ = [
     "MergeConflictError",
     "OwnershipConflictError",
     "QualityPolicyError",
+    "RetryBudgetExhaustedError",
     "StudioError",
     "WorkflowError",
     "WorkflowTransitionError",

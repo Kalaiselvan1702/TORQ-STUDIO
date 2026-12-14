@@ -52,13 +52,14 @@ def test_studio_settings_secure_defaults() -> None:
     assert settings.allow_cloud_code_context is False
     assert settings.allow_paid_providers is False
     assert settings.max_concurrent_developers == 2
-    assert settings.max_concurrent_agents == 2
+    assert settings.max_concurrent_agents == 4
     assert settings.max_workflow_steps == 150
     assert settings.max_workflow_retries == 3
     assert settings.workflow_stage_timeout_seconds == 1800
     assert settings.agent_execution_timeout_seconds == 900
-    assert settings.studio_max_agent_iterations == 25
-    assert settings.max_tool_calls_per_execution == 60
+    assert settings.studio_max_agent_iterations == 30
+    assert settings.max_tool_calls_per_execution == 40
+    assert settings.max_command_executions_per_task == 20
     assert settings.model_request_timeout_seconds == 180
     assert settings.groq_request_timeout_seconds == 180
     assert settings.gemini_request_timeout_seconds == 180

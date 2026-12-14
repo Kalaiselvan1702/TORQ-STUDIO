@@ -37,19 +37,41 @@ class StudioSettings(Settings):
     # ── Factory Workflow & Agent Execution Bounds ──────────────────────
     max_workflow_steps: int = Field(default=150, ge=1, le=1000)
     max_workflow_retries: int = Field(default=3, ge=0, le=20)
+    max_manual_stage_retries: int = Field(default=5, ge=0, le=20)
+    manual_recovery_timeout_seconds: int = Field(default=1800, ge=30, le=14400)
     workflow_stage_timeout_seconds: int = Field(default=1800, ge=30, le=14400)
     agent_execution_timeout_seconds: int = Field(default=900, ge=10, le=7200)
-    studio_max_agent_iterations: int = Field(default=25, ge=1, le=200)
-    max_tool_calls_per_execution: int = Field(default=60, ge=1, le=500)
+    studio_max_agent_iterations: int = Field(default=30, ge=1, le=200)
+    max_tool_calls_per_execution: int = Field(default=40, ge=1, le=500)
+    max_command_executions_per_task: int = Field(default=20, ge=1, le=20)
     max_model_retry_attempts: int = Field(default=3, ge=0, le=10)
-    studio_schema_repair_attempts: int = Field(default=1, ge=0, le=3)
-    max_developer_correction_cycles: int = Field(default=2, ge=0, le=10)
-    max_applied_changesets_per_task: int = Field(default=3, ge=1, le=20)
+    studio_schema_repair_attempts: int = Field(default=2, ge=0, le=2)
+    max_developer_correction_cycles: int = Field(default=5, ge=0, le=10)
+    max_applied_changesets_per_task: int = Field(default=8, ge=1, le=20)
+    # Authoritative Developer Agent sandbox command timeout bounds (seconds)
+    developer_command_timeout_seconds: int = Field(
+        default=120,
+        ge=1,
+        le=120,
+        description=(
+            "Default maximum timeout in seconds for standard Developer Agent sandbox commands. "
+            "Synchronized with CommandPolicy.max_timeout_seconds."
+        ),
+    )
+    developer_extended_command_timeout_seconds: int | None = Field(
+        default=None,
+        ge=120,
+        le=300,
+        description=(
+            "Optional bounded timeout override (up to 300s) applied ONLY to allowlisted "
+            "long-running test, build, or lint commands via CommandPolicy."
+        ),
+    )
     role_model_overrides: dict[str, str] = Field(default_factory=dict)
     # Phase 8 Controlled Multi-Agent Parallelism bounds (hard dev ceiling = 4)
     concurrency_enabled: bool = Field(default=True)
     max_concurrent_developers: int = Field(default=2, ge=1, le=4)
-    max_concurrent_agents: int = Field(default=2, ge=1, le=8)
+    max_concurrent_agents: int = Field(default=4, ge=1, le=8)
     max_concurrent_per_workflow: int = Field(default=2, ge=1, le=4)
     max_concurrent_per_project: int = Field(default=2, ge=1, le=4)
     max_concurrent_model_requests: int = Field(default=2, ge=1, le=8)
@@ -256,6 +278,10 @@ class StudioSettings(Settings):
                 "studio_schema_repair_attempts": self.studio_schema_repair_attempts,
                 "max_developer_correction_cycles": self.max_developer_correction_cycles,
                 "max_applied_changesets_per_task": self.max_applied_changesets_per_task,
+                "developer_command_timeout_seconds": self.developer_command_timeout_seconds,
+                "developer_extended_command_timeout_seconds": (
+                    self.developer_extended_command_timeout_seconds
+                ),
                 "groq_request_timeout_seconds": self.groq_request_timeout_seconds,
                 "gemini_request_timeout_seconds": self.gemini_request_timeout_seconds,
                 "ollama_request_timeout_seconds": self.ollama_request_timeout_seconds,

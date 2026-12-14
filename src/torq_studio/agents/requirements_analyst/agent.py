@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import TYPE_CHECKING, Any
 
 from torq_code.gateway import ConversationMessage, MessageRole
@@ -11,6 +13,9 @@ from torq_studio.agents.contracts import (
 )
 from torq_studio.agents.definitions import build_requirements_analyst_definition
 from torq_studio.runtime.base_agent import BaseAgent
+
+_QUANTITATIVE_VALUE_RE = re.compile(r"(?<!\w)\d+(?:[.,]\d+)?%?")
+
 
 if TYPE_CHECKING:
     from torq_studio.config import StudioSettings
@@ -53,7 +58,7 @@ class RequirementsAnalystAgent(BaseAgent):
         guidance = (
             "Task Instructions:\n"
             "- Analyze the project brief thoroughly without inventing unsupported features, "
-            "stakeholders, or quantitative NFR numbers.\n"
+            "stakeholders, or quantitative targets.\n"
             "- Capture missing details as open_questions or explicit assumptions.\n"
             "- If revision_feedback is present, revise the specification while preserving "
             "accurate confirmed facts and stable identifiers.\n"
@@ -76,6 +81,47 @@ class RequirementsAnalystAgent(BaseAgent):
         brief_name = str(invocation.input_payload.get("project_name", "")).strip()
         if brief_name and not spec.project_name.strip():
             return ["RequirementsSpecification.project_name must be populated from the brief."]
+
+        brief_fields = (
+            "project_description",
+            "problem_statement",
+            "target_users",
+            "objectives",
+            "known_constraints",
+            "preferred_features",
+            "existing_project_context",
+            "user_references",
+        )
+        brief_evidence = json.dumps(
+            {key: invocation.input_payload.get(key) for key in brief_fields},
+            ensure_ascii=False,
+            default=str,
+        )
+        supported_values = set(_QUANTITATIVE_VALUE_RE.findall(brief_evidence))
+        unsupported_targets: list[str] = []
+        for objective in spec.objectives:
+            unsupported_targets.extend(
+                f"objective '{objective.objective_id}' success_indicator: {value}"
+                for value in _QUANTITATIVE_VALUE_RE.findall(objective.success_indicator)
+                if value not in supported_values
+            )
+        for nfr in spec.non_functional_requirements:
+            target_text = " ".join(
+                filter(
+                    None,
+                    [nfr.target_metric, *nfr.acceptance_criteria],
+                )
+            )
+            unsupported_targets.extend(
+                f"NFR '{nfr.requirement_id}' target: {value}"
+                for value in _QUANTITATIVE_VALUE_RE.findall(target_text)
+                if value not in supported_values
+            )
+        if unsupported_targets:
+            return [
+                "Quantitative targets must be present in the user brief: "
+                + ", ".join(unsupported_targets)
+            ]
         return []
 
 

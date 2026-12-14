@@ -234,10 +234,16 @@ async def test_requirements_analyst_repairs_fabricated_nfr_metric_and_fails_on_b
     assert repaired.validation_status == ValidationStatus.REPAIRED
     assert repaired.iterations_used == 2
 
-    # Persistent failure exhausts bounded repair budget (1 repair) and fails cleanly
+    # Persistent failure exhausts bounded repair budget (2 repairs) and fails cleanly
     broken = deepcopy(bad_srs)
     gateway.complete = AsyncMock(  # type: ignore[method-assign]
         side_effect=[
+            InferenceResponse(
+                provider="ollama",
+                model="qwen2.5-coder:7b",
+                kind=ResponseKind.FINAL,
+                text=json.dumps(broken),
+            ),
             InferenceResponse(
                 provider="ollama",
                 model="qwen2.5-coder:7b",
@@ -260,3 +266,40 @@ async def test_requirements_analyst_repairs_fabricated_nfr_metric_and_fails_on_b
     )
     assert failed.status == AgentStatus.VALIDATION_FAILED
     assert failed.validation_status == ValidationStatus.INVALID
+
+
+def test_requirements_analyst_rejects_unsupported_quantitative_success_targets(
+    tmp_path: Path,
+) -> None:
+    settings = StudioSettings(_env_file=None, studio_data_dir=tmp_path)
+    gateway = ModelGateway(settings)
+    registry = register_phase4_specialists(settings=settings, gateway=gateway)
+    agent = registry.get_agent(REQUIREMENTS_ANALYST_ID)
+    assert isinstance(agent, RequirementsAnalystAgent)
+
+    srs = _srs_payload()
+    srs["objectives"][0]["success_indicator"] = (
+        "At least 70% adoption and user satisfaction of at least 4/5."
+    )
+    srs["non_functional_requirements"][0]["acceptance_criteria"] = [
+        "Respond within 250ms."
+    ]
+    invocation = AgentInvocation(
+        agent_id=REQUIREMENTS_ANALYST_ID,
+        input_payload={
+            "project_name": "InvoiceFlow",
+            "project_description": "Build an invoice drafting and export utility.",
+        },
+    )
+
+    errors = agent.validate_domain_output(invocation, srs)
+    assert errors == [
+        "Quantitative targets must be present in the user brief: objective 'OBJ-001' "
+        "success_indicator: 70%, objective 'OBJ-001' success_indicator: 4, "
+        "objective 'OBJ-001' success_indicator: 5, NFR 'NFR-001' target: 250"
+    ]
+
+    invocation.input_payload["project_description"] += (
+        " Target 70% adoption, 4/5 satisfaction, and 250ms response time."
+    )
+    assert agent.validate_domain_output(invocation, srs) == []

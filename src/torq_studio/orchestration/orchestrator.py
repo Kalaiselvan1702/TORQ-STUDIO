@@ -13,6 +13,7 @@ from torq_studio.orchestration.models import (
     ApprovalRequest,
     ApprovalStatus,
     Project,
+    ProjectStatus,
     WorkflowDefinition,
     WorkflowEvent,
     WorkflowRun,
@@ -24,6 +25,7 @@ from torq_studio.orchestration.scheduler import AgentScheduler
 from torq_studio.orchestration.workflow_engine import WorkflowEngine
 from torq_studio.persistence.artifact_store import ArtifactEnvelope, ArtifactStore
 from torq_studio.persistence.factory_store import FactoryStore
+from torq_studio.recovery.engine import SelfHealingRecoveryEngine
 
 if TYPE_CHECKING:
     import asyncio
@@ -72,6 +74,7 @@ class FactoryOrchestrator:
         self.recovery_manager = recovery_manager or RecoveryManager(
             self.store, self.approval_manager, self.event_bus
         )
+        self.self_healing = SelfHealingRecoveryEngine(self.store, self.event_bus)
 
     # ── Projects ──────────────────────────────────────────────────────
 
@@ -119,6 +122,10 @@ class FactoryOrchestrator:
         project = self.store.get_project(project_id)
         if project is None:
             raise WorkflowError(f"Project '{project_id}' not found.")
+        if project.status != ProjectStatus.ACTIVE:
+            raise WorkflowError(
+                f"Cannot create workflow for archived or inactive project '{project_id}'."
+            )
         if not definition.enabled:
             raise WorkflowError(
                 f"WorkflowDefinition '{definition.workflow_definition_id}' is disabled."
@@ -256,6 +263,14 @@ class FactoryOrchestrator:
             is_resume=True,
         )
 
+    def inspect_retry_eligibility(
+        self,
+        workflow_id: str,
+        stage_id: str,
+    ) -> dict[str, Any]:
+        """Inspect failure diagnostics and automatic/manual retry eligibility."""
+        return self.workflow_engine.inspect_retry_eligibility(workflow_id, stage_id)
+
     def retry_failed_stage(
         self,
         workflow_id: str,
@@ -264,14 +279,20 @@ class FactoryOrchestrator:
         actor_type: str = "user",
         actor_id: str = "user",
         reason: str | None = None,
+        manual_recovery: bool = False,
+        confirmed: bool = False,
+        idempotency_key: str | None = None,
     ) -> tuple[WorkflowRun, WorkflowStage]:
-        """Reset a failed stage to READY for bounded retry while preserving audit history."""
+        """Reset a failed stage to READY for bounded retry or confirmed manual recovery."""
         return self.workflow_engine.retry_failed_stage(
             workflow_id,
             stage_id,
             actor_type=actor_type,
             actor_id=actor_id,
             reason=reason,
+            manual_recovery=manual_recovery,
+            confirmed=confirmed,
+            idempotency_key=idempotency_key,
         )
 
     def cancel_workflow(

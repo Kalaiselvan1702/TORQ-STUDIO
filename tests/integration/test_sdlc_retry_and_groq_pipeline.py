@@ -150,6 +150,13 @@ async def test_failed_requirements_stage_retries_with_groq_and_preserves_history
                 provider="groq",
                 model="openai/gpt-oss-120b",
                 kind=ResponseKind.FINAL,
+                text="",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=0, total_tokens=100),
+            ),
+            InferenceResponse(
+                provider="groq",
+                model="openai/gpt-oss-120b",
+                kind=ResponseKind.FINAL,
                 text=_valid_srs_json("Campus Event & Club Manager"),
                 usage=TokenUsage(prompt_tokens=220, completion_tokens=410, total_tokens=630),
                 rate_limit={"http_status": 200, "x-ratelimit-remaining-requests": "998"},

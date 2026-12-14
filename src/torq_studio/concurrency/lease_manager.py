@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,7 @@ from torq_studio.orchestration.events import (
     EVENT_EXECUTION_LEASE_ACQUIRED,
     EVENT_EXECUTION_LEASE_EXPIRED,
     EVENT_EXECUTION_LEASE_REJECTED,
+    EVENT_EXECUTION_LEASE_RELEASED,
     EVENT_EXECUTION_LEASE_RENEWED,
     EVENT_EXECUTION_RECOVERY_REQUIRED,
     WorkflowEventBus,
@@ -197,15 +199,50 @@ class ExecutionLeaseManager:
         final_status: LeaseStatus = LeaseStatus.RELEASED,
     ) -> bool:
         """Release or finalize ``lease`` iff generation matches."""
-        return self.store.release_execution_lease_tx(
+        released = self.store.release_execution_lease_tx(
             lease_id=lease.lease_id,
             expected_generation=lease.lease_generation,
             final_status=final_status.value,
         )
+        if released:
+            self.events.emit(
+                workflow_id=lease.workflow_id,
+                project_id=lease.project_id,
+                work_item_id=lease.work_item_id,
+                event_type=EVENT_EXECUTION_LEASE_RELEASED,
+                actor_type="lease_manager",
+                actor_id=lease.worker_id,
+                safe_metadata={
+                    "lease_id": lease.lease_id,
+                    "execution_id": lease.execution_id,
+                    "lease_generation": lease.lease_generation,
+                    "final_status": final_status.value,
+                },
+                message=f"Lease '{lease.lease_id}' transitioned to {final_status.value}",
+            )
+        return released
 
-    def expire_stale_leases(self) -> list[dict[str, Any]]:
-        """Expire active leases past their TTL and record audit events."""
-        expired = self.store.expire_stale_leases()
+    def expire_stale_leases(
+        self,
+        *,
+        grace_seconds: float = 0.0,
+        live_worker_check: Callable[[str], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Expire active leases past their TTL + grace unless the worker is confirmed live."""
+        excluded_ids: list[str] = []
+        if live_worker_check is not None:
+            for row in self.store.list_execution_leases(status="active"):
+                worker_id = str(row.get("worker_id") or "")
+                try:
+                    if worker_id and live_worker_check(worker_id):
+                        excluded_ids.append(str(row["lease_id"]))
+                except Exception:
+                    continue
+
+        expired = self.store.expire_stale_leases(
+            grace_seconds=grace_seconds,
+            exclude_lease_ids=excluded_ids,
+        )
         for row in expired:
             self.events.emit(
                 workflow_id=str(row["workflow_id"]),

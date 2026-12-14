@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import json
 import re
+import tomllib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from torq_studio.development.contracts import FileOperation, ProposedFileChange
@@ -25,6 +29,51 @@ _EMBEDDED_SECRET_LITERALS = (
 )
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+_MULTILINE_SYNTAX_SUFFIXES = frozenset({
+    ".py",
+    ".toml",
+    ".sql",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".css",
+    ".js",
+    ".ts",
+})
+
+
+def validate_file_content_integrity(rel_path: str, text: str) -> str | None:
+    """Validate multiline formatting (no literal escaped \\n dumps) and parser syntax."""
+    suffix = Path(rel_path).suffix.lower()
+    if suffix in _MULTILINE_SYNTAX_SUFFIXES:
+        # Catch double-escaped LLM dumps such as '[project]\\nname = ...' on a single line.
+        if "\n" not in text and len(re.findall(r"(?<!\\)\\n", text)) >= 2:
+            return (
+                f"Content integrity error in '{rel_path}': found literal '\\\\n' escape sequences "
+                "without actual newlines; write actual UTF-8 line breaks."
+            )
+
+    if suffix == ".toml":
+        try:
+            tomllib.loads(text)
+        except Exception as exc:
+            return f"TOML syntax error in '{rel_path}': {exc}"
+    elif suffix == ".json":
+        try:
+            json.loads(text)
+        except Exception as exc:
+            return f"JSON syntax error in '{rel_path}': {exc}"
+    elif suffix == ".py" and text.strip():
+        try:
+            ast.parse(text, filename=rel_path)
+        except SyntaxError as exc:
+            return (
+                f"Python syntax error in '{rel_path}' at line {exc.lineno}, "
+                f"col {exc.offset}: {exc.msg}"
+            )
+    return None
 
 
 def apply_unified_diff_text(original_text: str, unified_diff: str) -> str:
@@ -274,6 +323,10 @@ class PatchValidator:
                         )
                         security_violation = True
                         break
+                content_err = validate_file_content_integrity(rel, final_text)
+                if content_err is not None:
+                    errors.append(content_err)
+                    continue
                 new_hash = hashlib.sha256(encoded).hexdigest()
 
             resolved.append(
@@ -309,4 +362,5 @@ __all__ = [
     "PatchValidator",
     "ResolvedFileChange",
     "apply_unified_diff_text",
+    "validate_file_content_integrity",
 ]

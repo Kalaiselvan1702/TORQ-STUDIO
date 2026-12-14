@@ -232,22 +232,73 @@
 </head>
 <body class="wb-shell bg-canvas text-text-primary flex flex-col h-screen overflow-hidden font-sans antialiased selection:bg-slate-700/40 selection:text-white">
 
+  <!-- Branded First-Load Startup Introduction (Non-Blocking, Skippable, Reduced-Motion Safe) -->
+  <div id="torq-intro-overlay" class="torq-intro-overlay hidden" role="dialog" aria-label="TORQ STUDIO Introduction" aria-modal="false">
+    <div class="torq-intro-mark-wrap torq-no-square-mask">
+      <svg width="96" height="72" viewBox="0 0 64 48" fill="none" shape-rendering="geometricPrecision" aria-label="TORQ STUDIO Logo">
+        <defs>
+          <linearGradient id="torqIntroHexGrad" x1="22" y1="6" x2="54" y2="42" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#A855F7"/>
+            <stop offset="55%" stop-color="#6366F1"/>
+            <stop offset="100%" stop-color="#38BDF8"/>
+          </linearGradient>
+          <linearGradient id="torqIntroStreakGrad" x1="2" y1="24" x2="22" y2="24" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#A855F7" stop-opacity="0"/>
+            <stop offset="100%" stop-color="#A855F7" stop-opacity="0.95"/>
+          </linearGradient>
+        </defs>
+        <g class="torq-intro-streak">
+          <line x1="2" y1="17" x2="20" y2="17" stroke="url(#torqIntroStreakGrad)" stroke-width="2" stroke-linecap="round"/>
+          <line x1="6" y1="24" x2="18" y2="24" stroke="url(#torqIntroStreakGrad)" stroke-width="2.2" stroke-linecap="round"/>
+          <line x1="3" y1="31" x2="20" y2="31" stroke="url(#torqIntroStreakGrad)" stroke-width="1.8" stroke-linecap="round"/>
+        </g>
+        <path class="torq-intro-hex" d="M38 6L52 14V34L38 42L24 34V14L38 6Z" stroke="url(#torqIntroHexGrad)" stroke-width="2.4" stroke-linejoin="round" fill="none"/>
+        <path class="torq-intro-t" d="M30 17H46M38 17V33" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <div class="torq-intro-title text-lg font-semibold tracking-tight text-white">TORQ STUDIO</div>
+    <div class="torq-intro-subtitle text-xs font-mono text-slate-400 mt-1">Agentic Software Factory</div>
+    <button id="torq-intro-skip-btn" type="button" class="torq-intro-skip">Skip Intro · Esc</button>
+  </div>
+  <script>
+    (function () {
+      try {
+        var seen = window.sessionStorage.getItem('torq_studio_intro_seen') === '1';
+        var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!seen && !reduced) {
+          var ov = document.getElementById('torq-intro-overlay');
+          if (ov) ov.classList.remove('hidden');
+        }
+      } catch (_e) {}
+    })();
+  </script>
+
   <!-- Top Minimal Application Chrome (Exclusive TORQ STUDIO Brand) -->
-  <header class="h-11 bg-canvas border-b border-white/[0.05] px-3.5 flex items-center justify-between shrink-0 select-none text-xs text-text-muted z-40">
-    <!-- Left Area: Mobile Rail Toggle + Brandmark + Sidebar Toggle + Workspace/Workflow Context -->
-    <div class="flex items-center space-x-2.5 min-w-0">
-      <button id="wb-mobile-rail-toggle" type="button" title="Toggle Navigation Menu" class="md:hidden text-text-muted hover:text-white p-1.5 rounded hover:bg-white/[0.04]">
+  <header class="wb-top-header h-11 bg-canvas border-b border-white/[0.06] px-3.5 flex items-center justify-between shrink-0 select-none text-xs text-text-muted z-40">
+    <!-- Left Area: Mobile Rail Toggle + Brandmark + Sidebar Toggle + Workspace/Project/Workflow Context -->
+    <div class="flex items-center space-x-2 min-w-0">
+      <button id="wb-mobile-rail-toggle" type="button" title="Toggle Navigation Menu" aria-label="Toggle Navigation Menu" class="md:hidden text-text-muted hover:text-white p-1.5 rounded hover:bg-white/[0.04]">
         <i class="fa-solid fa-bars text-xs"></i>
       </button>
-      <!-- Minimal Geometric TORQ Monogram -->
-      <div onclick="window.TorqWorkbenchApp ? TorqWorkbenchApp.navigateTo('overview') : startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none shrink-0" title="TORQ STUDIO Factory Overview">
-        <div class="w-6 h-6 rounded-md bg-gradient-to-br from-slate-900 to-slate-800 border border-white/10 flex items-center justify-center text-accent-steel shadow-sm">
-          <svg width="16" height="16" viewBox="0 0 48 48" fill="none" aria-label="TORQ logo">
-            <path d="M24 6L38 14V34L24 42L10 34V14L24 6Z" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round"/>
-            <path d="M16 18H32M24 18V34" stroke="#F4F4F5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="32" cy="18" r="2.8" fill="#38BDF8"/>
-          </svg>
-        </div>
+      <!-- Established TORQ Brandmark (White T, Purple-to-Cyan Hex, Left Purple Motion Streaks, No Square Wrapper) -->
+      <div onclick="window.TorqWorkbenchApp ? TorqWorkbenchApp.navigateTo('overview') : startNewSession()" class="flex items-center space-x-2 cursor-pointer hover:opacity-90 transition select-none shrink-0 torq-no-square-mask" title="TORQ STUDIO Factory Overview">
+        <svg width="26" height="20" viewBox="0 0 64 48" fill="none" aria-label="TORQ logo" class="shrink-0">
+          <defs>
+            <linearGradient id="torqHeaderHexGrad" x1="22" y1="6" x2="54" y2="42" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#A855F7"/>
+              <stop offset="100%" stop-color="#38BDF8"/>
+            </linearGradient>
+            <linearGradient id="torqHeaderStreakGrad" x1="2" y1="24" x2="20" y2="24" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#A855F7" stop-opacity="0"/>
+              <stop offset="100%" stop-color="#A855F7" stop-opacity="0.9"/>
+            </linearGradient>
+          </defs>
+          <line x1="2" y1="17" x2="20" y2="17" stroke="url(#torqHeaderStreakGrad)" stroke-width="2.4" stroke-linecap="round"/>
+          <line x1="6" y1="24" x2="18" y2="24" stroke="url(#torqHeaderStreakGrad)" stroke-width="2.6" stroke-linecap="round"/>
+          <line x1="3" y1="31" x2="20" y2="31" stroke="url(#torqHeaderStreakGrad)" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M38 6L52 14V34L38 42L24 34V14L38 6Z" stroke="url(#torqHeaderHexGrad)" stroke-width="2.8" stroke-linejoin="round"/>
+          <path d="M30 17H46M38 17V33" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
         <span class="font-semibold text-text-primary tracking-tight text-[13px]">
           TORQ <span class="text-accent-steel font-normal">STUDIO</span>
         </span>
@@ -255,33 +306,37 @@
       </div>
 
       <!-- Sidebar Toggle -->
-      <button id="sidebar-toggle-btn" onclick="if (window.TorqWorkbench && TorqWorkbench.state.route !== 'chat') { TorqWorkbench.toggleRail(); } else { toggleSidebar(); }" title="Toggle Navigation / Sidebar (Ctrl+B)" class="hidden md:inline-flex hover:text-white transition p-1 text-text-muted rounded hover:bg-white/[0.04]">
+      <button id="sidebar-toggle-btn" onclick="if (window.TorqWorkbench && TorqWorkbench.state.route !== 'chat') { TorqWorkbench.toggleRail(); } else { toggleSidebar(); }" title="Toggle Navigation / Sidebar (Ctrl+B)" aria-label="Toggle Navigation" class="hidden md:inline-flex hover:text-white transition p-1 text-text-muted rounded hover:bg-white/[0.04]">
         <i class="fa-solid fa-table-columns text-[11px]"></i>
       </button>
 
-      <!-- Active Project / Workspace Indicator -->
-      <button onclick="openWorkspaceModal()" title="Switch Active Project Workspace" class="hidden sm:flex items-center space-x-1.5 px-2 py-0.5 rounded bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11px] font-mono text-text-secondary hover:text-white transition truncate max-w-[165px]">
+      <!-- Active Workspace Selector -->
+      <button onclick="openWorkspaceModal()" title="Switch Active Workspace" class="flex items-center space-x-1.5 px-2 py-0.5 rounded bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.08] text-[11px] font-mono text-text-secondary hover:text-white transition truncate max-w-[140px] sm:max-w-[170px]">
         <i class="fa-regular fa-folder text-[10px] text-accent-steel"></i>
         <span id="header-ws-name" class="truncate">workspace</span>
         <i class="fa-solid fa-chevron-down text-[8px] ml-0.5 text-text-muted"></i>
       </button>
 
+      <!-- Active Project Pill -->
+      <button id="wb-header-proj-pill" type="button" onclick="window.TorqWorkbenchApp && TorqWorkbenchApp.navigateTo('projects')" title="Active Studio Project" class="hidden inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.06] transition">
+      </button>
+
       <!-- Active Workflow Status Pill -->
-      <div id="wb-header-wf-pill" onclick="window.TorqWorkbenchApp && TorqWorkbenchApp.navigateTo('workflows')" title="Active SDLC Workflow" class="hidden lg:flex items-center gap-1.5 cursor-pointer px-2 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05]">
+      <div id="wb-header-wf-pill" onclick="window.TorqWorkbenchApp && TorqWorkbenchApp.navigateTo('workflows')" title="Active SDLC Workflow" class="hidden lg:flex items-center gap-1.5 cursor-pointer px-2 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.06]">
         <span class="text-[11px] text-slate-500 font-mono">No Active Workflow</span>
       </div>
     </div>
 
-    <!-- Middle Area: Global Factory Search + Codebase Search -->
+    <!-- Middle Area: Global Factory Search -->
     <div class="flex items-center space-x-2">
-      <button id="wb-header-search-btn" type="button" title="Search Projects, Workflows, Agents, Artifacts (⌘K / Ctrl+K)" class="hidden sm:flex items-center space-x-2 px-2.5 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] text-[11px] text-text-muted hover:text-text-primary transition font-sans">
+      <button id="wb-header-search-btn" type="button" title="Search Active Workspace Projects, Workflows, Agents, Artifacts (⌘K / Ctrl+K)" class="hidden sm:flex items-center space-x-2 px-2.5 py-0.5 rounded bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.06] text-[11px] text-text-muted hover:text-text-primary transition font-sans">
         <i class="fa-solid fa-magnifying-glass text-[10px]"></i>
         <span>Search factory...</span>
         <span class="text-[9px] font-mono bg-white/[0.05] px-1 py-0.2 rounded border border-white/10">⌘K</span>
       </button>
     </div>
 
-    <!-- Right Area: Approvals Queue + SSE Stream + Working Memory + Cascade + Settings + Clear Chat -->
+    <!-- Right Area: Approvals Queue + SSE Stream + Chat-Specific Tools + Cascade + Settings -->
     <div class="flex items-center space-x-1.5 shrink-0">
       <button id="wb-header-approvals-btn" type="button" title="Pending Human Approvals" class="px-2 py-1 rounded-md bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.06] text-[11px] flex items-center gap-1.5 text-text-secondary hover:text-white">
         <i class="fa-solid fa-shield-halved text-[10px] text-amber-400"></i>
@@ -289,31 +344,31 @@
         <span id="wb-header-apr-count" class="px-1.5 py-0.2 rounded font-mono text-[10px] bg-white/10 text-slate-400">0</span>
       </button>
 
-      <div title="Live Workflow Event Stream (SSE)" class="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded bg-white/[0.02] border border-white/[0.05] text-[10.5px] font-mono">
+      <div title="Live Workflow Event Stream (SSE)" class="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded bg-white/[0.02] border border-white/[0.06] text-[10.5px] font-mono">
         <span id="wb-header-sse-dot" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
         <span id="wb-header-sse-label">connecting</span>
       </div>
 
-      <!-- Working Memory Trigger Button -->
-      <button onclick="toggleMemoryDrawer()" title="View Agent Working Memory & Knowledge Base" class="hidden md:flex px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white transition items-center space-x-1.5 border border-white/[0.06] text-[11px]">
+      <!-- Working Memory Trigger Button (Chat Mode Only) -->
+      <button id="wb-header-memory-btn" onclick="toggleMemoryDrawer()" title="View Agent Working Memory & Knowledge Base" class="hidden inline-flex px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white transition items-center space-x-1.5 border border-white/[0.06] text-[11px]">
         <i class="fa-solid fa-brain text-[10px] text-accent-steel"></i>
-        <span>Working Memory</span>
+        <span class="hidden md:inline">Working Memory</span>
       </button>
 
       <!-- Inference Cascade Dots -->
-      <div onclick="openModelPopover(event)" title="Inference Cascade: Gemini, Groq, Ollama" class="flex items-center space-x-1.5 cursor-pointer px-1.5 py-1 rounded hover:bg-white/[0.04] transition">
+      <div id="inference-cascade-indicator" onclick="openModelPopover(event)" title="Inference Cascade: Groq, Gemini, Ollama" class="flex items-center space-x-1.5 cursor-pointer px-1.5 py-1 rounded hover:bg-white/[0.04] transition">
         <span id="gemini-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
         <span id="groq-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
         <span id="ollama-dot" class="w-1.5 h-1.5 rounded-full bg-accent-emerald"></span>
       </div>
 
       <!-- Settings Trigger -->
-      <button onclick="openConfigModal()" title="System Diagnostics & Settings" class="text-text-muted hover:text-text-primary p-1.5 rounded hover:bg-white/[0.04] transition">
+      <button onclick="openConfigModal()" title="System Diagnostics & Settings" aria-label="System Diagnostics" class="text-text-muted hover:text-text-primary p-1.5 rounded hover:bg-white/[0.04] transition">
         <i class="fa-solid fa-gear text-xs"></i>
       </button>
 
-      <!-- Clear Active Conversation -->
-      <button onclick="promptClearChat()" title="Clear Active Conversation" class="text-text-muted hover:text-accent-rose p-1.5 rounded hover:bg-white/[0.04] transition">
+      <!-- Clear Active Conversation (Chat Mode Only) -->
+      <button id="wb-header-clear-chat-btn" onclick="promptClearChat()" title="Clear Active Conversation" aria-label="Clear Active Conversation" class="hidden text-text-muted hover:text-accent-rose p-1.5 rounded hover:bg-white/[0.04] transition">
         <i class="fa-regular fa-trash-can text-xs"></i>
       </button>
     </div>
@@ -425,19 +480,24 @@
         <!-- Official TORQ STUDIO Center Empty State -->
         <div id="welcome-container" class="flex-1 flex flex-col items-center justify-center -mt-10 select-none transition-opacity duration-200">
           
-          <!-- Original TORQ Geometric Emblem -->
-          <div class="mb-5 flex justify-center opacity-90 hover:opacity-100 transition-opacity duration-300">
-            <svg width="64" height="64" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <circle cx="24" cy="24" r="22" stroke="#242630" stroke-width="1.5" stroke-dasharray="3 3"/>
-              <path d="M24 6L38 14V34L24 42L10 34V14L24 6Z" stroke="url(#torqHexGrad)" stroke-width="2" stroke-linejoin="round"/>
-              <path d="M16 18H32M24 18V34" stroke="#F4F4F5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-              <circle cx="32" cy="18" r="2.5" fill="#38BDF8"/>
+          <!-- Established TORQ Geometric Emblem -->
+          <div class="mb-5 flex justify-center opacity-95 hover:opacity-100 transition-opacity duration-300 torq-no-square-mask">
+            <svg width="84" height="64" viewBox="0 0 64 48" fill="none" xmlns="http://www.w3.org/2000/svg">
               <defs>
-                <linearGradient id="torqHexGrad" x1="10" y1="6" x2="38" y2="42" gradientUnits="userSpaceOnUse">
-                  <stop stop-color="#38BDF8"/>
-                  <stop offset="1" stop-color="#9BB8D5"/>
+                <linearGradient id="torqHexGrad" x1="22" y1="6" x2="54" y2="42" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#A855F7"/>
+                  <stop offset="100%" stop-color="#38BDF8"/>
+                </linearGradient>
+                <linearGradient id="torqWelcomeStreak" x1="2" y1="24" x2="20" y2="24" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#A855F7" stop-opacity="0"/>
+                  <stop offset="100%" stop-color="#A855F7" stop-opacity="0.9"/>
                 </linearGradient>
               </defs>
+              <line x1="2" y1="17" x2="20" y2="17" stroke="url(#torqWelcomeStreak)" stroke-width="2" stroke-linecap="round"/>
+              <line x1="6" y1="24" x2="18" y2="24" stroke="url(#torqWelcomeStreak)" stroke-width="2.2" stroke-linecap="round"/>
+              <line x1="3" y1="31" x2="20" y2="31" stroke="url(#torqWelcomeStreak)" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M38 6L52 14V34L38 42L24 34V14L38 6Z" stroke="url(#torqHexGrad)" stroke-width="2.2" stroke-linejoin="round"/>
+              <path d="M30 17H46M38 17V33" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </div>
 
@@ -1429,6 +1489,13 @@
           appState.workspaceName = data.workspace_name;
           if ($('header-ws-name')) $('header-ws-name').textContent = data.workspace_name;
           if ($('capsule-ws-name')) $('capsule-ws-name').textContent = data.workspace_name;
+        }
+        if (window.TorqWorkbenchApp && typeof window.TorqWorkbenchApp.onWorkspaceSwitched === 'function') {
+          await window.TorqWorkbenchApp.onWorkspaceSwitched(
+            data.workspace_root,
+            data.workspace_name,
+            Boolean(data.git && data.git.is_git_repo)
+          );
         }
         appState.activeSessionId = 'session-1';
         try {
@@ -3325,6 +3392,13 @@
         $('gemini-dot').className = data.providers.gemini ? 'w-1.5 h-1.5 rounded-full bg-accent-emerald' : 'w-1.5 h-1.5 rounded-full bg-slate-600';
         $('groq-dot').className = data.providers.groq ? 'w-1.5 h-1.5 rounded-full bg-accent-emerald' : 'w-1.5 h-1.5 rounded-full bg-slate-600';
         $('ollama-dot').className = data.providers.ollama ? 'w-1.5 h-1.5 rounded-full bg-accent-emerald' : 'w-1.5 h-1.5 rounded-full bg-slate-600';
+        const cascadeIndicator = $('inference-cascade-indicator');
+        if (cascadeIndicator && Array.isArray(data.provider_order) && data.provider_order.length) {
+          const providerNames = data.provider_order.map(
+            provider => String(provider).charAt(0).toUpperCase() + String(provider).slice(1)
+          );
+          cascadeIndicator.title = `Inference Cascade: ${providerNames.join(', ')}`;
+        }
 
         // Sidebar Docker Sandbox Status Indicator
         const dsb = data.docker_sandbox;
@@ -4943,6 +5017,9 @@
                 fetchStatus();
                 fetchProjects();
                 fetchFiles(false);
+                if (window.TorqWorkbenchApp && typeof window.TorqWorkbenchApp.onWorkspaceSwitched === 'function') {
+                  window.TorqWorkbenchApp.onWorkspaceSwitched(payload.workspace_root || null, null, null);
+                }
               }, 120);
             }
           } catch (err) {}

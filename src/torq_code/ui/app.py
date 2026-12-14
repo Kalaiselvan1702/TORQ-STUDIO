@@ -1032,11 +1032,17 @@ def create_ui_app(
         sessions_store.clear()
         sessions_store.update(_load_sessions_for_ws(target_str))
 
+        studio_svc = getattr(app.state, "studio_service", None)
+        if studio_svc is not None and hasattr(studio_svc, "set_active_workspace"):
+            studio_svc.set_active_workspace(target_str)
+
         return {
             "workspace_root": target_str,
             "workspace_name": Path(target_str).name,
             "git": _get_git_info(target_str),
         }
+
+    app.state._activate_workspace_cb = _activate_workspace
 
     @app.post("/api/projects/add")
     async def add_project(req: ProjectAddRequest) -> dict[str, Any]:

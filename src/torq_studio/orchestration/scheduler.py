@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,6 @@ from torq_studio.runtime.contracts import (
 from torq_studio.runtime.registry import AgentRegistry, AgentRegistryError
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Sequence
 
     from torq_studio.concurrency.contracts import ConcurrencyPolicy
@@ -240,7 +240,48 @@ class AgentScheduler:
             message=f"Dispatched agent '{item.assigned_agent_id}' for '{item.title}'",
         )
 
-        result = await agent.execute(invocation, cancellation_event=cancellation_event)
+        try:
+            result = await agent.execute(invocation, cancellation_event=cancellation_event)
+        except asyncio.CancelledError:
+            completed_at = utc_now()
+            duration_ms = max(0.0, (completed_at - started_at).total_seconds() * 1000.0)
+            self._store.record_agent_execution(
+                execution_id=execution_id,
+                workflow_id=item.workflow_id,
+                stage_id=item.stage_id,
+                work_item_id=item.work_item_id,
+                agent_id=item.assigned_agent_id,
+                status=AgentStatus.CANCELLED.value,
+                started_at=started_at,
+                completed_at=completed_at,
+                duration_ms=duration_ms,
+                requested_provider=req_provider,
+                requested_model=req_model,
+                error_category="cancelled",
+                errors=[{"code": "cancelled", "message": "Agent execution cancelled before completion."}],
+                output_preview="Agent execution cancelled.",
+            )
+            raise
+        except Exception as exc:
+            completed_at = utc_now()
+            duration_ms = max(0.0, (completed_at - started_at).total_seconds() * 1000.0)
+            self._store.record_agent_execution(
+                execution_id=execution_id,
+                workflow_id=item.workflow_id,
+                stage_id=item.stage_id,
+                work_item_id=item.work_item_id,
+                agent_id=item.assigned_agent_id,
+                status=AgentStatus.MODEL_FAILED.value,
+                started_at=started_at,
+                completed_at=completed_at,
+                duration_ms=duration_ms,
+                requested_provider=req_provider,
+                requested_model=req_model,
+                error_category="runtime_exception",
+                errors=[{"code": type(exc).__name__, "message": str(exc)}],
+                output_preview=str(exc)[:500],
+            )
+            raise
 
         self._store.record_agent_execution(
             execution_id=result.execution_id,
@@ -274,7 +315,10 @@ class AgentScheduler:
             retry_count=result.retry_count,
             rate_limit=result.rate_limit,
             failover_history=result.failover_history,
-            timing_breakdown=result.timing_breakdown,
+            timing_breakdown={
+                **dict(result.timing_breakdown or {}),
+                **({"budgets": dict(result.budget_summary)} if result.budget_summary else {}),
+            },
         )
 
         if result.status == AgentStatus.SUCCEEDED:

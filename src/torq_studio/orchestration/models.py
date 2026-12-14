@@ -267,6 +267,7 @@ class WorkflowStage(BaseModel):
     output_artifact_ids: list[str] = Field(default_factory=list)
     requires_approval: bool = False
     retry_count: int = Field(default=0, ge=0)
+    manual_retry_count: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=utc_now)
     started_at: datetime | None = None
     completed_at: datetime | None = None

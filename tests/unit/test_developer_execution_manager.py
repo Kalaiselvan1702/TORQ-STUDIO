@@ -136,7 +136,7 @@ def _setup_manager(
     plan_ready: bool = True,
     enabled: bool = True,
     sandbox_mock: DockerSandboxManager | None = None,
-    max_correction_cycles: int = 2,
+    max_correction_cycles: int | None = None,
 ) -> tuple[
     FactoryStore,
     ArtifactStore,
@@ -267,6 +267,25 @@ def _setup_manager(
         max_correction_cycles=max_correction_cycles,
     )
     return store, art_store, gw, mgr, project, run, stage, wi, plan_env.artifact_id
+
+
+def test_execution_budgets_are_clamped_to_global_settings(tmp_path: Path) -> None:
+    """Developer-requested command, correction, and patch budgets cannot exceed global limits."""
+    _, _, _, manager, *_ = _setup_manager(tmp_path, max_correction_cycles=99)
+    capped = DeveloperExecutionManager(
+        settings=manager.settings,
+        registry=manager.registry,
+        store=manager.store,
+        artifact_store=manager.artifact_store,
+        event_bus=manager.events,
+        max_correction_cycles=99,
+        max_applied_changesets=99,
+        max_command_executions=99,
+    )
+
+    assert capped.max_correction_cycles == manager.settings.max_developer_correction_cycles
+    assert capped.max_applied_changesets == manager.settings.max_applied_changesets_per_task
+    assert capped.max_command_executions == manager.settings.max_command_executions_per_task
 
 
 @pytest.mark.asyncio

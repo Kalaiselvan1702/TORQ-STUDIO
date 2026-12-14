@@ -62,12 +62,13 @@ def test_groq_is_default_primary_provider_and_expanded_budgets() -> None:
     assert studio_cfg.max_workflow_steps == 150
     assert studio_cfg.workflow_stage_timeout_seconds == 1800
     assert studio_cfg.agent_execution_timeout_seconds == 900
-    assert studio_cfg.studio_max_agent_iterations == 25
-    assert studio_cfg.max_tool_calls_per_execution == 60
+    assert studio_cfg.studio_max_agent_iterations == 30
+    assert studio_cfg.max_tool_calls_per_execution == 40
+    assert studio_cfg.max_command_executions_per_task == 20
     assert studio_cfg.max_model_retry_attempts == 3
-    assert studio_cfg.studio_schema_repair_attempts == 1
-    assert studio_cfg.max_developer_correction_cycles == 2
-    assert studio_cfg.max_applied_changesets_per_task == 3
+    assert studio_cfg.studio_schema_repair_attempts == 2
+    assert studio_cfg.max_developer_correction_cycles == 5
+    assert studio_cfg.max_applied_changesets_per_task == 8
     assert studio_cfg.allow_cloud_inference is False
 
 
@@ -117,7 +118,9 @@ def test_all_eight_specialists_route_to_groq_primary(tmp_path: Path) -> None:
         assert isinstance(meta["permission_profile"], dict)
         assert agent.definition.execution_budget.request_timeout_seconds == 180.0
         assert agent.definition.execution_budget.max_wall_clock_seconds == 900.0
-        assert agent.definition.execution_budget.max_iterations == 25
+        assert agent.definition.execution_budget.max_iterations == 30
+        assert agent.definition.execution_budget.max_tool_calls == 40
+        assert agent.definition.execution_budget.max_schema_repair_attempts == 2
 
 
 @pytest.mark.asyncio
@@ -349,7 +352,7 @@ async def test_failed_and_timed_out_executions_persist_provider_telemetry_and_pr
     )
 
     store = FactoryStore(settings=settings)
-    assert store.get_schema_version() == SCHEMA_VERSION == 3
+    assert store.get_schema_version() == SCHEMA_VERSION >= 4
     bus = WorkflowEventBus(store)
     proj = store.save_project(Project(project_id="proj-t", name="T", workspace_root=str(tmp_path)))
     store.save_workflow_definition(

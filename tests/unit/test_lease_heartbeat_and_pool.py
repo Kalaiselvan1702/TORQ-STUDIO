@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 def _seed_store(tmp_path: Path) -> tuple[FactoryStore, WorkflowEventBus, WorkItem, WorkItem, str]:
     settings = StudioSettings(_env_file=None, studio_db_path=tmp_path / "studio.db")
     store = FactoryStore(settings=settings)
-    assert store.get_schema_version() == SCHEMA_VERSION == 3
+    assert store.get_schema_version() == SCHEMA_VERSION >= 4
     bus = WorkflowEventBus(store)
     proj = store.save_project(
         Project(project_id="proj-l", name="Lease", workspace_root=str(tmp_path))

@@ -14,6 +14,8 @@ from torq_code.ui.session_store import scrub_secrets
 
 DEVELOPMENT_CONTRACT_VERSION = "1.0.0"
 DEVELOPER_AGENT_ID = "developer_agent"
+DEFAULT_MAX_COMMAND_TIMEOUT_SECONDS = 120
+MAX_EXTENDED_COMMAND_TIMEOUT_SECONDS = 300
 
 
 def utc_now() -> datetime:
@@ -61,9 +63,30 @@ class StructuredCommandRequest(BaseModel):
     executable: str
     arguments: list[str] = Field(default_factory=list)
     working_directory: str = "."
-    timeout_seconds: int = Field(default=60, ge=1, le=300)
+    timeout_seconds: int = Field(
+        default=60,
+        json_schema_extra={
+            "minimum": 1,
+            "maximum": DEFAULT_MAX_COMMAND_TIMEOUT_SECONDS,
+            "description": (
+                f"Sandboxed execution timeout in seconds (1-{DEFAULT_MAX_COMMAND_TIMEOUT_SECONDS}s "
+                "default CommandPolicy limit; split long operations into bounded commands <= "
+                f"{DEFAULT_MAX_COMMAND_TIMEOUT_SECONDS}s)."
+            ),
+        },
+    )
     purpose: str
     related_task_id: str
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def validate_timeout_bounds(cls, value: int) -> int:
+        if value < 1 or value > MAX_EXTENDED_COMMAND_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"timeout_seconds must be between 1 and {MAX_EXTENDED_COMMAND_TIMEOUT_SECONDS}s "
+                f"(standard CommandPolicy limit is {DEFAULT_MAX_COMMAND_TIMEOUT_SECONDS}s)."
+            )
+        return value
 
     @field_validator("command_id", "executable", "working_directory", "purpose", "related_task_id")
     @classmethod

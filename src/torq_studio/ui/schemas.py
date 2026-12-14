@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -40,16 +40,24 @@ class StudioCreateProjectWorkflowRequest(BaseModel):
 
 
 class StudioWorkflowActionRequest(BaseModel):
-    """Request body for start, pause, resume, or cancel operations."""
+    """Request body for start, pause, resume, cancel, or stage retry/manual recovery."""
 
     actor_id: str = Field(default="user", min_length=1, max_length=64)
     reason: str | None = Field(default=None, max_length=500)
     wait: bool = False
+    manual_recovery: bool = False
+    confirmed: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=80)
 
     @field_validator("actor_id")
     @classmethod
     def _validate_actor(cls, value: str) -> str:
         return validate_safe_identifier(value.strip(), "actor_id")
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def _validate_idempotency(cls, value: str | None) -> str | None:
+        return _safe_opt_id(value, "idempotency_key")
 
 
 class StudioApprovalDecisionRequest(BaseModel):
@@ -75,6 +83,54 @@ class StudioAgentToggleRequest(BaseModel):
     """Enable or disable a registered specialist agent cleanly."""
 
     enabled: bool
+
+
+class StudioWorkspaceSwitchRequest(BaseModel):
+    """Request payload for atomically switching the active Studio workspace."""
+
+    path: str = Field(min_length=1, max_length=512)
+
+
+class StudioProjectUpdateRequest(BaseModel):
+    """Validated request payload for updating project identity metadata cleanly."""
+
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+    expected_workspace_root: str | None = Field(default=None, max_length=512)
+    actor_id: str = Field(default="user", min_length=1, max_length=64)
+
+    @field_validator("actor_id")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return validate_safe_identifier(value.strip(), "actor_id")
+
+
+class StudioProjectLifecycleRequest(BaseModel):
+    """Safe archival or restoration request validated against workspace ownership."""
+
+    actor_id: str = Field(default="user", min_length=1, max_length=64)
+    expected_workspace_root: str | None = Field(default=None, max_length=512)
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("actor_id")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return validate_safe_identifier(value.strip(), "actor_id")
+
+
+class StudioProjectDeleteRequest(BaseModel):
+    """Explicit deletion mode & ownership-verified confirmation payload."""
+
+    mode: Literal["archive", "permanent"] = "archive"
+    actor_id: str = Field(default="user", min_length=1, max_length=64)
+    expected_workspace_root: str | None = Field(default=None, max_length=512)
+    confirm_project_name: str | None = Field(default=None, max_length=120)
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("actor_id")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return validate_safe_identifier(value.strip(), "actor_id")
 
 
 class StudioProviderTestRequest(BaseModel):

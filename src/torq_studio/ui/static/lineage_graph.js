@@ -24,84 +24,94 @@
   }
 
   function renderStagePipelineSvg(stages, selectedStageId) {
-    const { escapeHtml } = global.TorqAPI;
+    const { escapeHtml, statusBadgeHtml } = global.TorqAPI;
     if (!stages || !stages.length) {
       return '<div class="wb-empty">No persisted workflow stages available.</div>';
     }
-    const cols = 4;
-    const w = 220;
-    const h = 58;
-    const gx = 26;
-    const gy = 22;
-    const pad = 16;
-    const rows = Math.ceil(stages.length / cols);
-    const svgW = pad * 2 + cols * w + (cols - 1) * gx;
-    const svgH = pad * 2 + rows * h + (rows - 1) * gy;
 
-    const coords = {};
-    stages.forEach(function (st, idx) {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      coords[st.stage_id] = {
-        x: pad + col * (w + gx),
-        y: pad + row * (h + gy),
-        st: st,
-      };
-    });
-
-    const edgesSvg = [];
-    stages.forEach(function (st) {
-      const dst = coords[st.stage_id];
-      const deps = st.depends_on || [];
-      deps.forEach(function (depId) {
-        const src = coords[depId];
-        if (!src || !dst) return;
-        const x1 = src.x + w;
-        const y1 = src.y + h / 2;
-        const x2 = dst.x;
-        const y2 = dst.y + h / 2;
-        if (Math.abs(src.y - dst.y) < 5 && dst.x > src.x) {
-          edgesSvg.push(
-            '<path d="M' + x1 + ' ' + y1 + ' L' + x2 + ' ' + y2 + '" stroke="#3b455a" stroke-width="1.5" fill="none" marker-end="url(#wb-arrow)"/>'
-          );
-        } else {
-          const mx1 = src.x + w / 2;
-          const my1 = src.y + h;
-          const mx2 = dst.x + w / 2;
-          const my2 = dst.y;
-          edgesSvg.push(
-            '<path d="M' + mx1 + ' ' + my1 + ' C ' + mx1 + ' ' + ((my1 + my2) / 2) + ', ' + mx2 + ' ' + ((my1 + my2) / 2) + ', ' + mx2 + ' ' + my2 + '" stroke="#333c4f" stroke-width="1.25" stroke-dasharray="3 3" fill="none" marker-end="url(#wb-arrow)"/>'
-          );
-        }
-      });
-    });
-
-    const nodesSvg = stages
-      .map(function (st) {
-        const c = coords[st.stage_id];
-        const pal = stateColors(st.status);
-        const isSel = selectedStageId === st.stage_id;
+    const legendItems = [
+      { cls: 'succeeded', label: 'Completed' },
+      { cls: 'running', label: 'Running / Ready' },
+      { cls: 'waiting_for_approval', label: 'Awaiting Approval' },
+      { cls: 'failed', label: 'Failed' },
+      { cls: 'blocked', label: 'Blocked' },
+      { cls: 'cancelled', label: 'Cancelled' },
+    ]
+      .map(function (item) {
         return (
-          '<g class="cursor-pointer" data-stage-select="' + escapeHtml(st.stage_id) + '" tabindex="0" role="button" aria-label="Stage ' + escapeHtml(st.name) + ' ' + escapeHtml(st.status) + '">' +
-          '<rect x="' + c.x + '" y="' + c.y + '" width="' + w + '" height="' + h + '" rx="6" fill="' + pal.fill + '" stroke="' + (isSel ? '#38bdf8' : pal.stroke) + '" stroke-width="' + (isSel ? '2.2' : '1.3') + '"/>' +
-          '<text x="' + (c.x + 10) + '" y="' + (c.y + 20) + '" fill="#f1f5f9" font-size="11.5" font-weight="600" font-family="sans-serif">' +
-          escapeHtml((st.sequence || 0) + '. ' + (st.name || st.stage_id)).slice(0, 29) +
-          '</text>' +
-          '<text x="' + (c.x + 10) + '" y="' + (c.y + 38) + '" fill="' + pal.text + '" font-size="10" font-family="monospace">' +
-          escapeHtml(st.status) +
-          (st.requires_approval ? ' · gate' : '') +
-          '</text></g>'
+          '<span class="wb-legend-item">' +
+          '<span class="wb-legend-dot wb-status-' + item.cls + '" aria-hidden="true"></span>' +
+          '<span>' + escapeHtml(item.label) + '</span>' +
+          '</span>'
+        );
+      })
+      .join('');
+
+    const nodesHtml = stages
+      .map(function (st, idx) {
+        const statusLower = String(st.status || 'pending').toLowerCase();
+        const isSel = selectedStageId === st.stage_id;
+        const seqNum = String(st.sequence || idx + 1).padStart(2, '0');
+        const fullName = st.name || st.stage_id;
+        const owner = st.assigned_agent_id || 'Governance Gate';
+        const isGate = Boolean(st.requires_approval_gate || st.requires_approval);
+        const autoRetry = Number(st.retry_count || 0);
+        const manualRetry = Number(st.manual_retry_count || 0);
+        const retryMeta = [];
+        if (autoRetry > 0) retryMeta.push('Auto ' + autoRetry);
+        if (manualRetry > 0) retryMeta.push('Manual ' + manualRetry);
+
+        const nextStage = idx < stages.length - 1 ? stages[idx + 1] : null;
+        const isRowEnd4 = (idx + 1) % 4 === 0 && nextStage;
+
+        return (
+          '<div class="wb-pipeline-step' + (isRowEnd4 ? ' wb-row-end-4' : '') + '">' +
+          '<button type="button" ' +
+          'data-stage-select="' + escapeHtml(st.stage_id) + '" ' +
+          'aria-pressed="' + (isSel ? 'true' : 'false') + '" ' +
+          'aria-label="Stage ' + seqNum + ': ' + escapeHtml(fullName) + ', status ' + escapeHtml(statusLower) + '" ' +
+          'class="wb-stage-node wb-node-' + escapeHtml(statusLower) + (isSel ? ' selected' : '') + '">' +
+          '<div class="wb-stage-node-head">' +
+          '<span class="wb-stage-seq">#' + escapeHtml(seqNum) + '</span>' +
+          '<div class="wb-stage-badges">' +
+          (isGate
+            ? '<span class="wb-gate-chip"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i>Gate</span>'
+            : '') +
+          statusBadgeHtml(statusLower) +
+          '</div>' +
+          '</div>' +
+          '<div class="wb-stage-title">' + escapeHtml(fullName) + '</div>' +
+          '<div class="wb-stage-foot">' +
+          '<span class="wb-stage-owner"><i class="fa-solid fa-' + (st.assigned_agent_id ? 'microchip' : 'gavel') + '" aria-hidden="true"></i>' + escapeHtml(owner) + '</span>' +
+          (retryMeta.length ? '<span class="wb-stage-retries">' + escapeHtml(retryMeta.join(' · ')) + '</span>' : '') +
+          '</div>' +
+          '</button>' +
+          (nextStage
+            ? '<div class="wb-stage-connector' + (isRowEnd4 ? ' wb-conn-wrap' : '') + '" aria-hidden="true">' +
+              '<i class="fa-solid fa-arrow-right wb-conn-horiz"></i>' +
+              '<i class="fa-solid fa-arrow-down wb-conn-vert"></i>' +
+              '</div>'
+            : '') +
+          '</div>'
         );
       })
       .join('');
 
     return (
-      '<div class="wb-panel p-3 overflow-x-auto" role="region" aria-label="Full SDLC Stage Graph">' +
-      '<svg width="' + svgW + '" height="' + svgH + '" viewBox="0 0 ' + svgW + ' ' + svgH + '" style="width:100%;min-width:620px;max-width:' + svgW + 'px;height:auto;" class="block mx-auto">' +
-      '<defs><marker id="wb-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/></marker></defs>' +
-      edgesSvg.join('') +
-      nodesSvg +
-      '</svg></div>'
+      '<section class="wb-panel wb-pipeline-shell" role="region" aria-label="Full 12-Stage SDLC Process Graph">' +
+      '<div class="wb-pipeline-head">' +
+      '<div>' +
+      '<h2 class="wb-pipeline-heading">12-Stage SDLC Engineering Process</h2>' +
+      '<p class="wb-pipeline-sub">Select any stage node to inspect execution provenance, artifacts, and recovery eligibility.</p>' +
+      '</div>' +
+      '<div class="wb-pipeline-legend" aria-label="Stage status legend">' + legendItems + '</div>' +
+      '</div>' +
+      '<div class="wb-pipeline-center">' +
+      '<div class="wb-pipeline-grid" role="list">' +
+      nodesHtml +
+      '</div>' +
+      '</div>' +
+      '</section>'
     );
   }
 

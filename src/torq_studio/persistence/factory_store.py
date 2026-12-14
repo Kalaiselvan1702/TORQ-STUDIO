@@ -11,14 +11,15 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from torq_code.ui.session_store import scrub_secrets
 from torq_studio.config import StudioSettings
-from torq_studio.errors import StudioError, WorkflowError
+from torq_studio.errors import ConcurrencyError, StudioError, WorkflowError
 from torq_studio.logging import get_studio_logger
 from torq_studio.orchestration.models import (
     ApprovalRequest,
@@ -38,11 +39,11 @@ from torq_studio.orchestration.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 logger = get_studio_logger("persistence.factory_store")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -103,6 +104,7 @@ _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
         output_artifact_ids_json TEXT NOT NULL,
         requires_approval INTEGER NOT NULL,
         retry_count INTEGER NOT NULL DEFAULT 0,
+        manual_retry_count INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         started_at TEXT,
         completed_at TEXT,
@@ -426,10 +428,133 @@ _MIGRATION_V3_STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE agent_executions ADD COLUMN timing_breakdown_json TEXT",
 )
 
+_AUXILIARY_AUDIT_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS project_lifecycle_audit (
+        audit_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        workspace_root TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        reason TEXT,
+        occurred_at TEXT NOT NULL,
+        details_json TEXT NOT NULL
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_project_audit_proj "
+        "ON project_lifecycle_audit(project_id, occurred_at)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS failure_records (
+        failure_id TEXT PRIMARY KEY,
+        error_code TEXT NOT NULL,
+        category TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        project_id TEXT,
+        workflow_id TEXT,
+        execution_id TEXT,
+        stage_id TEXT,
+        work_item_id TEXT,
+        agent_id TEXT,
+        occurred_at TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        safe_diagnostics_json TEXT NOT NULL,
+        retryable INTEGER NOT NULL DEFAULT 0,
+        recovery_eligible INTEGER NOT NULL DEFAULT 0,
+        recommended_action TEXT NOT NULL,
+        requires_human_intervention INTEGER NOT NULL DEFAULT 1,
+        attempt_count INTEGER NOT NULL DEFAULT 1,
+        correlation_id TEXT NOT NULL,
+        provider TEXT,
+        model TEXT,
+        http_status INTEGER
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_failure_records_workflow "
+        "ON failure_records(workflow_id, occurred_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_failure_records_code "
+        "ON failure_records(error_code, occurred_at)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS recovery_attempts (
+        recovery_id TEXT PRIMARY KEY,
+        failure_id TEXT NOT NULL,
+        workflow_id TEXT,
+        project_id TEXT,
+        stage_id TEXT,
+        execution_id TEXT,
+        action TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt_order INTEGER NOT NULL DEFAULT 1,
+        eligibility_reason TEXT,
+        verification_result TEXT,
+        requested_provider TEXT,
+        actual_provider TEXT,
+        requested_model TEXT,
+        actual_model TEXT,
+        requires_human_intervention INTEGER NOT NULL DEFAULT 0,
+        correlation_id TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        details_json TEXT NOT NULL
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_recovery_attempts_workflow "
+        "ON recovery_attempts(workflow_id, started_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_recovery_attempts_failure "
+        "ON recovery_attempts(failure_id, attempt_order)"
+    ),
+)
+
+_MIGRATION_V5_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS command_executions (
+        command_exec_id TEXT PRIMARY KEY,
+        workflow_id TEXT,
+        project_id TEXT,
+        stage_id TEXT,
+        work_item_id TEXT,
+        execution_id TEXT,
+        parent_tool_id TEXT,
+        command_id TEXT,
+        executable TEXT NOT NULL,
+        arguments_json TEXT NOT NULL,
+        sandbox_id TEXT,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        is_retry INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        duration_ms REAL,
+        validation_passed INTEGER,
+        safe_output TEXT,
+        started_at TEXT NOT NULL,
+        completed_at TEXT
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_command_execs_workflow "
+        "ON command_executions(workflow_id, started_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_command_execs_execution "
+        "ON command_executions(execution_id, started_at)"
+    ),
+)
+
 MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
     (1, "Initial TORQ STUDIO factory workflow & artifact schema", _MIGRATION_V1_STATEMENTS),
     (2, "Phase 8 concurrency leases, ownership, worktrees & merge", _MIGRATION_V2_STATEMENTS),
     (3, "Post-Phase-10 execution attempt, token & failure telemetry columns", _MIGRATION_V3_STATEMENTS),
+    (4, "Phase 1.5 immutable project lifecycle audit trail", ()),
+    (5, "Phase 4.5 structured command execution telemetry table", _MIGRATION_V5_STATEMENTS),
 )
 
 
@@ -569,6 +694,16 @@ class FactoryStore:
                     """,
                     (version, description, utc_now().isoformat()),
                 )
+            for stmt in _AUXILIARY_AUDIT_STATEMENTS:
+                conn.execute(stmt)
+            stage_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(workflow_stages)").fetchall()
+            }
+            if "manual_retry_count" not in stage_cols:
+                conn.execute(
+                    "ALTER TABLE workflow_stages ADD COLUMN manual_retry_count INTEGER NOT NULL DEFAULT 0"
+                )
 
     def get_schema_version(self) -> int:
         """Return highest applied schema migration version."""
@@ -663,21 +798,461 @@ class FactoryStore:
                 (pattern, pattern, pattern, pattern, safe_limit, safe_offset),
             ).fetchall()
         total = int(total_row["cnt"]) if total_row is not None else 0
-        items = [
-            Project.model_construct(
-                project_id=row["project_id"],
-                name=row["name"],
-                description=row["description"],
-                workspace_root=row["workspace_root"],
-                repository_path=row["repository_path"],
-                status=ProjectStatus(row["status"]),
-                metadata=_json_loads_safe(row["metadata_json"], {}),
-                created_at=_parse_dt(row["created_at"]) or utc_now(),
-                updated_at=_parse_dt(row["updated_at"]) or utc_now(),
-            )
-            for row in rows
-        ]
+        items = [self._row_to_project(row) for row in rows]
         return items, total
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> Project:
+        return Project.model_construct(
+            project_id=row["project_id"],
+            name=row["name"],
+            description=row["description"],
+            workspace_root=row["workspace_root"],
+            repository_path=row["repository_path"],
+            status=ProjectStatus(row["status"]),
+            metadata=_json_loads_safe(row["metadata_json"], {}),
+            created_at=_parse_dt(row["created_at"]) or utc_now(),
+            updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+        )
+
+    @staticmethod
+    def _insert_project_audit(
+        conn: sqlite3.Connection,
+        *,
+        project_id: str,
+        project_name: str,
+        workspace_root: str,
+        action: str,
+        actor_id: str,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        audit_id = f"aud-{uuid.uuid4().hex[:12]}"
+        ts = utc_now().isoformat()
+        safe_details = scrub_secrets(details or {})
+        conn.execute(
+            """
+            INSERT INTO project_lifecycle_audit (
+                audit_id, project_id, project_name, workspace_root,
+                action, actor_id, reason, occurred_at, details_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit_id,
+                project_id,
+                project_name,
+                workspace_root,
+                action,
+                actor_id,
+                str(scrub_secrets(reason)) if reason else None,
+                ts,
+                _json_dumps_safe(safe_details if isinstance(safe_details, dict) else {}),
+            ),
+        )
+        return {
+            "audit_id": audit_id,
+            "project_id": project_id,
+            "project_name": project_name,
+            "workspace_root": workspace_root,
+            "action": action,
+            "actor_id": actor_id,
+            "reason": str(scrub_secrets(reason)) if reason else None,
+            "occurred_at": ts,
+            "details": safe_details if isinstance(safe_details, dict) else {},
+        }
+
+    def list_project_lifecycle_audit(
+        self, *, project_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List immutable project lifecycle audit events (survives project deletion)."""
+        safe_limit = max(1, min(int(limit), 200))
+        with self.read_connection() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM project_lifecycle_audit
+                    WHERE project_id = ?
+                    ORDER BY occurred_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM project_lifecycle_audit
+                    ORDER BY occurred_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "audit_id": r["audit_id"],
+                "project_id": r["project_id"],
+                "project_name": r["project_name"],
+                "workspace_root": r["workspace_root"],
+                "action": r["action"],
+                "actor_id": r["actor_id"],
+                "reason": r["reason"],
+                "occurred_at": r["occurred_at"],
+                "details": _json_loads_safe(r["details_json"], {}),
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _inspect_project_blockers_conn(
+        conn: sqlite3.Connection, project_id: str
+    ) -> dict[str, Any]:
+        wf_rows = conn.execute(
+            "SELECT workflow_id, status FROM workflow_runs WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+        all_wf_ids = [str(r["workflow_id"]) for r in wf_rows]
+        active_wfs = [
+            {"workflow_id": str(r["workflow_id"]), "status": str(r["status"])}
+            for r in wf_rows
+            if str(r["status"])
+            in {
+                WorkflowStatus.RUNNING.value,
+                WorkflowStatus.WAITING_FOR_APPROVAL.value,
+                WorkflowStatus.PAUSED.value,
+                WorkflowStatus.RECOVERY_REQUIRED.value,
+            }
+        ]
+
+        active_execs: list[dict[str, Any]] = []
+        total_exec_count = 0
+        if all_wf_ids:
+            placeholders = ",".join("?" for _ in all_wf_ids)
+            total_exec_count = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM agent_executions WHERE workflow_id IN ({placeholders})",
+                    tuple(all_wf_ids),
+                ).fetchone()["cnt"]
+            )
+            exec_rows = conn.execute(
+                f"SELECT execution_id, agent_id, workflow_id, status FROM agent_executions WHERE workflow_id IN ({placeholders}) AND status = 'running'",
+                tuple(all_wf_ids),
+            ).fetchall()
+            active_execs = [dict(r) for r in exec_rows]
+
+        active_leases = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT lease_id, workflow_id, work_item_id, worker_id FROM execution_leases WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            ).fetchall()
+        ]
+        active_worktrees = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT worktree_id, workflow_id, branch_name, worktree_path, repo_mirror_path FROM worktree_records WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            ).fetchall()
+        ]
+        active_claims = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT claim_id, workflow_id, work_item_id, relative_paths_json FROM workspace_claims WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            ).fetchall()
+        ]
+
+        art_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM artifacts WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()["cnt"]
+        )
+        evt_cnt = 0
+        if all_wf_ids:
+            placeholders = ",".join("?" for _ in all_wf_ids)
+            evt_cnt = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM workflow_events WHERE workflow_id IN ({placeholders})",
+                    tuple(all_wf_ids),
+                ).fetchone()["cnt"]
+            )
+        wt_total = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM worktree_records WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()["cnt"]
+        )
+        lease_total = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM execution_leases WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()["cnt"]
+        )
+
+        reasons: list[str] = []
+        if active_wfs:
+            reasons.append(
+                f"{len(active_wfs)} active/in-progress workflow(s) ({', '.join(w['workflow_id'] for w in active_wfs[:3])})"
+            )
+        if active_execs:
+            reasons.append(f"{len(active_execs)} running specialist agent execution(s)")
+        if active_leases:
+            reasons.append(f"{len(active_leases)} active execution lease(s)")
+        if active_worktrees:
+            reasons.append(f"{len(active_worktrees)} active Git worktree(s)")
+        if active_claims:
+            reasons.append(f"{len(active_claims)} active file-write ownership claim(s)")
+
+        return {
+            "blocked": bool(reasons),
+            "reasons": reasons,
+            "active_workflows": active_wfs,
+            "active_executions": active_execs,
+            "active_leases": active_leases,
+            "active_worktrees": active_worktrees,
+            "active_claims": active_claims,
+            "counts": {
+                "workflow_count": len(all_wf_ids),
+                "artifact_count": art_cnt,
+                "execution_count": total_exec_count,
+                "lease_count": lease_total,
+                "worktree_count": wt_total,
+                "event_count": evt_cnt,
+            },
+        }
+
+    def inspect_project_active_blockers(self, project_id: str) -> dict[str, Any]:
+        """Return project active-execution blockers and owned record counts."""
+        with self.read_connection() as conn:
+            return self._inspect_project_blockers_conn(conn, project_id)
+
+    def rename_project_tx(
+        self,
+        project_id: str,
+        *,
+        new_name: str,
+        new_description: str | None = None,
+        actor_id: str = "user",
+    ) -> Project:
+        """Atomically rename or update description of a persisted Studio project."""
+        cleaned_name = new_name.strip()
+        if not cleaned_name:
+            raise ValueError("Project name cannot be blank.")
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkflowError(
+                    f"Project '{project_id}' was not found.",
+                    safe_detail="project not found",
+                )
+            proj = self._row_to_project(row)
+            old_name = proj.name
+            ts = utc_now()
+            desc = proj.description if new_description is None else new_description.strip()
+            conn.execute(
+                """
+                UPDATE projects
+                SET name = ?, description = ?, updated_at = ?
+                WHERE project_id = ?
+                """,
+                (cleaned_name, desc, ts.isoformat(), project_id),
+            )
+            self._insert_project_audit(
+                conn,
+                project_id=project_id,
+                project_name=cleaned_name,
+                workspace_root=proj.workspace_root,
+                action="rename",
+                actor_id=actor_id,
+                details={"old_name": old_name, "new_name": cleaned_name},
+            )
+            updated = proj.model_copy(update={"name": cleaned_name, "description": desc, "updated_at": ts})
+        return updated
+
+    def set_project_status_tx(
+        self,
+        project_id: str,
+        *,
+        status: ProjectStatus,
+        actor_id: str = "user",
+        reason: str | None = None,
+        require_no_active_blockers: bool = False,
+    ) -> tuple[Project, bool]:
+        """Idempotently archive or restore a Studio project inside a single transaction."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkflowError(
+                    f"Project '{project_id}' was not found.",
+                    safe_detail="project not found",
+                )
+            proj = self._row_to_project(row)
+            if proj.status == status:
+                return proj, True
+
+            if require_no_active_blockers:
+                guard = self._inspect_project_blockers_conn(conn, project_id)
+                if guard["blocked"]:
+                    raise ConcurrencyError(
+                        f"Cannot archive project '{proj.name}' while active execution exists: "
+                        + "; ".join(guard["reasons"]),
+                        safe_detail="active execution conflict",
+                    )
+
+            ts = utc_now()
+            meta = dict(proj.metadata or {})
+            if status == ProjectStatus.ARCHIVED:
+                meta["archived_at"] = ts.isoformat()
+                meta["archived_by"] = actor_id
+                if reason:
+                    meta["archive_reason"] = str(scrub_secrets(reason))
+            else:
+                meta.pop("archived_at", None)
+                meta.pop("archived_by", None)
+                meta.pop("archive_reason", None)
+                meta["restored_at"] = ts.isoformat()
+                meta["restored_by"] = actor_id
+
+            conn.execute(
+                """
+                UPDATE projects
+                SET status = ?, metadata_json = ?, updated_at = ?
+                WHERE project_id = ?
+                """,
+                (status.value, _json_dumps_safe(meta), ts.isoformat(), project_id),
+            )
+            action = "archive" if status == ProjectStatus.ARCHIVED else "restore"
+            self._insert_project_audit(
+                conn,
+                project_id=project_id,
+                project_name=proj.name,
+                workspace_root=proj.workspace_root,
+                action=action,
+                actor_id=actor_id,
+                reason=reason,
+                details={"previous_status": proj.status.value, "new_status": status.value},
+            )
+            updated = proj.model_copy(
+                update={"status": status, "metadata": meta, "updated_at": ts}
+            )
+        return updated, False
+
+    def delete_project_permanently_tx(
+        self,
+        project_id: str,
+        *,
+        actor_id: str = "user",
+        reason: str | None = None,
+        pre_delete_hook: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically delete a project and strictly project-owned DB records, preserving audit trail."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                prev_audit = conn.execute(
+                    """
+                    SELECT * FROM project_lifecycle_audit
+                    WHERE project_id = ? AND action = 'permanent_delete'
+                    ORDER BY occurred_at DESC
+                    LIMIT 1
+                    """,
+                    (project_id,),
+                ).fetchone()
+                if prev_audit is not None:
+                    return {
+                        "status": "deleted",
+                        "idempotent": True,
+                        "already_deleted": True,
+                        "project_id": project_id,
+                        "project_name": prev_audit["project_name"],
+                        "workspace_root": prev_audit["workspace_root"],
+                        "audit_id": prev_audit["audit_id"],
+                        "counts_removed": _json_loads_safe(prev_audit["details_json"], {}),
+                    }
+                raise WorkflowError(
+                    f"Project '{project_id}' was not found.",
+                    safe_detail="project not found",
+                )
+
+            proj = self._row_to_project(row)
+            guard = self._inspect_project_blockers_conn(conn, project_id)
+            if guard["blocked"]:
+                raise ConcurrencyError(
+                    f"Cannot permanently delete project '{proj.name}' while active execution exists: "
+                    + "; ".join(guard["reasons"]),
+                    safe_detail="active execution conflict",
+                )
+
+            wf_rows = conn.execute(
+                "SELECT workflow_id FROM workflow_runs WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            wf_ids = [str(r["workflow_id"]) for r in wf_rows]
+
+            wt_rows = conn.execute(
+                "SELECT worktree_id, worktree_path, repo_mirror_path FROM worktree_records WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            wt_paths = [
+                {
+                    "worktree_id": str(r["worktree_id"]),
+                    "worktree_path": str(r["worktree_path"]),
+                    "repo_mirror_path": str(r["repo_mirror_path"]),
+                }
+                for r in wt_rows
+            ]
+
+            if pre_delete_hook is not None:
+                pre_delete_hook()
+
+            counts = guard["counts"]
+            conn.execute("DELETE FROM workspace_claims WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM execution_leases WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM artifact_versions WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM artifacts WHERE project_id = ?", (project_id,))
+            if wf_ids:
+                placeholders = ",".join("?" for _ in wf_ids)
+                conn.execute(
+                    f"DELETE FROM agent_executions WHERE workflow_id IN ({placeholders})",
+                    tuple(wf_ids),
+                )
+            conn.execute("DELETE FROM workflow_runs WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
+
+            audit = self._insert_project_audit(
+                conn,
+                project_id=project_id,
+                project_name=proj.name,
+                workspace_root=proj.workspace_root,
+                action="permanent_delete",
+                actor_id=actor_id,
+                reason=reason,
+                details={
+                    **counts,
+                    "workspace_files_preserved": True,
+                },
+            )
+            return {
+                "status": "deleted",
+                "idempotent": False,
+                "already_deleted": False,
+                "project_id": project_id,
+                "project_name": proj.name,
+                "workspace_root": proj.workspace_root,
+                "audit_id": audit["audit_id"],
+                "counts_removed": counts,
+                "owned_worktrees": wt_paths,
+                "workspace_files_preserved": True,
+            }
 
     # ── Workflow Definitions ──────────────────────────────────────────
 
@@ -783,9 +1358,9 @@ class FactoryStore:
                 workflow_id, stage_id, name, description, sequence, status,
                 assigned_agent_id, depends_on_json, input_artifact_ids_json,
                 output_artifact_ids_json, requires_approval, retry_count,
-                created_at, started_at, completed_at
+                manual_retry_count, created_at, started_at, completed_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 stage.workflow_id,
@@ -800,6 +1375,7 @@ class FactoryStore:
                 _json_dumps_safe(stage.output_artifact_ids),
                 1 if stage.requires_approval else 0,
                 stage.retry_count,
+                stage.manual_retry_count,
                 stage.created_at.isoformat(),
                 stage.started_at.isoformat() if stage.started_at else None,
                 stage.completed_at.isoformat() if stage.completed_at else None,
@@ -1033,6 +1609,11 @@ class FactoryStore:
                 output_artifact_ids=_json_loads_safe(row["output_artifact_ids_json"], []),
                 requires_approval=bool(row["requires_approval"]),
                 retry_count=int(row["retry_count"]),
+                manual_retry_count=(
+                    int(row["manual_retry_count"])
+                    if "manual_retry_count" in row.keys() and row["manual_retry_count"] is not None
+                    else 0
+                ),
                 created_at=_parse_dt(row["created_at"]) or utc_now(),
                 started_at=_parse_dt(row["started_at"]),
                 completed_at=_parse_dt(row["completed_at"]),
@@ -1055,6 +1636,7 @@ class FactoryStore:
                     input_artifact_ids_json = ?,
                     output_artifact_ids_json = ?,
                     retry_count = ?,
+                    manual_retry_count = ?,
                     started_at = ?,
                     completed_at = ?
                 WHERE workflow_id = ? AND stage_id = ?
@@ -1064,6 +1646,7 @@ class FactoryStore:
                     _json_dumps_safe(stage.input_artifact_ids),
                     _json_dumps_safe(stage.output_artifact_ids),
                     stage.retry_count,
+                    stage.manual_retry_count,
                     stage.started_at.isoformat() if stage.started_at else None,
                     stage.completed_at.isoformat() if stage.completed_at else None,
                     stage.workflow_id,
@@ -1420,6 +2003,91 @@ class FactoryStore:
                 ),
             )
 
+    @staticmethod
+    def _row_to_agent_execution(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        return {
+            "execution_id": row["execution_id"],
+            "workflow_id": row["workflow_id"],
+            "stage_id": row["stage_id"],
+            "work_item_id": row["work_item_id"],
+            "agent_id": row["agent_id"],
+            "status": row["status"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"],
+            "duration_ms": row["duration_ms"],
+            "requested_provider": row["requested_provider"],
+            "requested_model": row["requested_model"],
+            "actual_provider": row["actual_provider"],
+            "actual_model": row["actual_model"],
+            "fallback_used": bool(row["fallback_used"]),
+            "fallback_reason": row["fallback_reason"],
+            "iterations_used": int(row["iterations_used"]),
+            "tool_calls_used": int(row["tool_calls_used"]),
+            "validation_status": row["validation_status"],
+            "errors": _json_loads_safe(row["errors_json"], []),
+            "output_preview": row["output_preview"],
+            "attempt_id": row["attempt_id"] if "attempt_id" in keys else None,
+            "attempt_order": int(row["attempt_order"]) if "attempt_order" in keys and row["attempt_order"] is not None else 1,
+            "prompt_tokens": row["prompt_tokens"] if "prompt_tokens" in keys else None,
+            "completion_tokens": row["completion_tokens"] if "completion_tokens" in keys else None,
+            "total_tokens": row["total_tokens"] if "total_tokens" in keys else None,
+            "timeout_stage": row["timeout_stage"] if "timeout_stage" in keys else None,
+            "error_category": row["error_category"] if "error_category" in keys else None,
+            "http_status": row["http_status"] if "http_status" in keys else None,
+            "retry_count": int(row["retry_count"]) if "retry_count" in keys and row["retry_count"] is not None else 0,
+            "rate_limit": _json_loads_safe(row["rate_limit_json"], None) if "rate_limit_json" in keys else None,
+            "failover_history": _json_loads_safe(row["failover_history_json"], []) if "failover_history_json" in keys else [],
+            "timing_breakdown": _json_loads_safe(row["timing_breakdown_json"], {}) if "timing_breakdown_json" in keys else {},
+        }
+
+    def get_agent_execution(self, execution_id: str) -> dict[str, Any] | None:
+        """Return a single persisted agent execution record by ``execution_id``."""
+        with self.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+        return self._row_to_agent_execution(row) if row is not None else None
+
+    def resolve_agent_execution_by_identifier(
+        self,
+        identifier: str,
+        *,
+        workflow_id: str | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None] | None:
+        """Resolve either an ``execution_id`` or a provider ``attempt_id`` to its execution record."""
+        direct = self.get_agent_execution(identifier)
+        if direct is not None:
+            return "agent_execution", direct, None
+
+        like_pattern = f"%{identifier}%"
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_executions
+                WHERE attempt_id = ? OR failover_history_json LIKE ?
+                ORDER BY CASE WHEN workflow_id = ? THEN 0 ELSE 1 END, started_at DESC
+                """,
+                (identifier, like_pattern, workflow_id or ""),
+            ).fetchall()
+        for row in rows:
+            ex = self._row_to_agent_execution(row)
+            if str(ex.get("attempt_id") or "") == identifier:
+                matched = next(
+                    (
+                        dict(a)
+                        for a in (ex.get("failover_history") or [])
+                        if isinstance(a, dict) and str(a.get("attempt_id") or "") == identifier
+                    ),
+                    {"attempt_id": identifier, "provider": ex.get("actual_provider"), "model": ex.get("actual_model")},
+                )
+                return "provider_attempt", ex, matched
+            for a in ex.get("failover_history") or []:
+                if isinstance(a, dict) and str(a.get("attempt_id") or "") == identifier:
+                    return "provider_attempt", ex, dict(a)
+        return None
+
     def get_agent_executions(self, workflow_id: str) -> list[dict[str, Any]]:
         """List persisted agent execution records for a workflow."""
         with self.read_connection() as conn:
@@ -1431,43 +2099,7 @@ class FactoryStore:
                 """,
                 (workflow_id,),
             ).fetchall()
-        return [
-            {
-                "execution_id": row["execution_id"],
-                "workflow_id": row["workflow_id"],
-                "stage_id": row["stage_id"],
-                "work_item_id": row["work_item_id"],
-                "agent_id": row["agent_id"],
-                "status": row["status"],
-                "started_at": row["started_at"],
-                "completed_at": row["completed_at"],
-                "duration_ms": row["duration_ms"],
-                "requested_provider": row["requested_provider"],
-                "requested_model": row["requested_model"],
-                "actual_provider": row["actual_provider"],
-                "actual_model": row["actual_model"],
-                "fallback_used": bool(row["fallback_used"]),
-                "fallback_reason": row["fallback_reason"],
-                "iterations_used": int(row["iterations_used"]),
-                "tool_calls_used": int(row["tool_calls_used"]),
-                "validation_status": row["validation_status"],
-                "errors": _json_loads_safe(row["errors_json"], []),
-                "output_preview": row["output_preview"],
-                "attempt_id": row["attempt_id"] if "attempt_id" in row.keys() else None,
-                "attempt_order": int(row["attempt_order"]) if "attempt_order" in row.keys() and row["attempt_order"] is not None else 1,
-                "prompt_tokens": row["prompt_tokens"] if "prompt_tokens" in row.keys() else None,
-                "completion_tokens": row["completion_tokens"] if "completion_tokens" in row.keys() else None,
-                "total_tokens": row["total_tokens"] if "total_tokens" in row.keys() else None,
-                "timeout_stage": row["timeout_stage"] if "timeout_stage" in row.keys() else None,
-                "error_category": row["error_category"] if "error_category" in row.keys() else None,
-                "http_status": row["http_status"] if "http_status" in row.keys() else None,
-                "retry_count": int(row["retry_count"]) if "retry_count" in row.keys() and row["retry_count"] is not None else 0,
-                "rate_limit": _json_loads_safe(row["rate_limit_json"], None) if "rate_limit_json" in row.keys() else None,
-                "failover_history": _json_loads_safe(row["failover_history_json"], []) if "failover_history_json" in row.keys() else [],
-                "timing_breakdown": _json_loads_safe(row["timing_breakdown_json"], {}) if "timing_breakdown_json" in row.keys() else {},
-            }
-            for row in rows
-        ]
+        return [self._row_to_agent_execution(row) for row in rows]
 
     def record_event(self, event: WorkflowEvent) -> WorkflowEvent:
         """Persist a single ``WorkflowEvent``."""
@@ -2095,25 +2727,35 @@ class FactoryStore:
             return False
         return str(row["expires_at"]) > check_ts
 
-    def expire_stale_leases(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Mark active leases past ``expires_at`` as expired and return expired rows."""
-        cutoff = (now or utc_now()).isoformat()
+    def expire_stale_leases(
+        self,
+        *,
+        now: datetime | None = None,
+        grace_seconds: float = 0.0,
+        exclude_lease_ids: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Mark active leases past ``expires_at + grace_seconds`` as expired and return them."""
+        ref_now = now or utc_now()
+        cutoff_dt = ref_now - timedelta(seconds=max(0.0, float(grace_seconds)))
+        cutoff = cutoff_dt.isoformat()
+        excluded = {str(x) for x in exclude_lease_ids if x}
         with self.transaction() as conn:
-            stale = conn.execute(
+            candidates = conn.execute(
                 """
                 SELECT * FROM execution_leases
                 WHERE status = 'active' AND expires_at <= ?
                 """,
                 (cutoff,),
             ).fetchall()
-            if stale:
+            stale = [r for r in candidates if str(r["lease_id"]) not in excluded]
+            for row in stale:
                 conn.execute(
                     """
                     UPDATE execution_leases
                     SET status = 'expired'
-                    WHERE status = 'active' AND expires_at <= ?
+                    WHERE lease_id = ? AND status = 'active'
                     """,
-                    (cutoff,),
+                    (row["lease_id"],),
                 )
         return [dict(r) for r in stale]
 
@@ -2263,7 +2905,10 @@ class FactoryStore:
                     peak_concurrency = excluded.peak_concurrency,
                     fallback_reason = excluded.fallback_reason,
                     completed_at = excluded.completed_at,
-                    metadata_json = excluded.metadata_json
+                    metadata_json = CASE
+                        WHEN ? IS NULL THEN parallel_batches.metadata_json
+                        ELSE excluded.metadata_json
+                    END
                 """,
                 (
                     batch_id,
@@ -2279,6 +2924,7 @@ class FactoryStore:
                     started_at.isoformat(),
                     completed_at.isoformat() if completed_at else None,
                     _json_dumps_safe(metadata or {}),
+                    None if metadata is None else "set",
                 ),
             )
 
@@ -2639,6 +3285,252 @@ class FactoryStore:
                 )
         tmp_dest.replace(dest)
         return dest
+
+    def record_failure_tx(self, record: dict[str, Any]) -> None:
+        """Atomically persist a scrubbed structured failure record."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO failure_records (
+                    failure_id, error_code, category, severity,
+                    project_id, workflow_id, execution_id, stage_id,
+                    work_item_id, agent_id, occurred_at, summary,
+                    safe_diagnostics_json, retryable, recovery_eligible,
+                    recommended_action, requires_human_intervention,
+                    attempt_count, correlation_id, provider, model, http_status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record["failure_id"]),
+                    str(record["error_code"]),
+                    str(record["category"]),
+                    str(record["severity"]),
+                    record.get("project_id"),
+                    record.get("workflow_id"),
+                    record.get("execution_id"),
+                    record.get("stage_id"),
+                    record.get("work_item_id"),
+                    record.get("agent_id"),
+                    str(record.get("timestamp") or utc_now().isoformat()),
+                    scrub_secrets(str(record.get("summary") or ""))[:400],
+                    _json_dumps_safe(record.get("safe_diagnostics") or {}),
+                    1 if record.get("retryable") else 0,
+                    1 if record.get("recovery_eligible") else 0,
+                    str(record.get("recommended_action") or "none"),
+                    1 if record.get("requires_human_intervention", True) else 0,
+                    int(record.get("attempt_count") or 1),
+                    str(record.get("correlation_id") or f"corr-{uuid.uuid4().hex[:12]}"),
+                    record.get("provider"),
+                    record.get("model"),
+                    record.get("http_status"),
+                ),
+            )
+
+    def get_failure_record(self, failure_id: str) -> dict[str, Any] | None:
+        """Fetch a single structured failure record by ID."""
+        with self.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM failure_records WHERE failure_id = ?",
+                (failure_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["safe_diagnostics"] = _json_loads_safe(d.pop("safe_diagnostics_json", "{}"), {})
+        d["retryable"] = bool(d["retryable"])
+        d["recovery_eligible"] = bool(d["recovery_eligible"])
+        d["requires_human_intervention"] = bool(d["requires_human_intervention"])
+        return d
+
+    def list_failure_records(
+        self,
+        *,
+        workflow_id: str | None = None,
+        project_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List recent scrubbed failure records optionally filtered by workflow or project."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM failure_records
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR project_id = ?)
+                ORDER BY occurred_at DESC
+                LIMIT ?
+                """,
+                (workflow_id, workflow_id, project_id, project_id, max(1, min(limit, 500))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["safe_diagnostics"] = _json_loads_safe(d.pop("safe_diagnostics_json", "{}"), {})
+            d["retryable"] = bool(d["retryable"])
+            d["recovery_eligible"] = bool(d["recovery_eligible"])
+            d["requires_human_intervention"] = bool(d["requires_human_intervention"])
+            out.append(d)
+        return out
+
+    def record_recovery_attempt_tx(self, attempt: dict[str, Any]) -> None:
+        """Atomically persist a recovery attempt lifecycle record."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO recovery_attempts (
+                    recovery_id, failure_id, workflow_id, project_id, stage_id,
+                    execution_id, action, status, attempt_order, eligibility_reason,
+                    verification_result, requested_provider, actual_provider,
+                    requested_model, actual_model, requires_human_intervention,
+                    correlation_id, started_at, completed_at, details_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(attempt["recovery_id"]),
+                    str(attempt["failure_id"]),
+                    attempt.get("workflow_id"),
+                    attempt.get("project_id"),
+                    attempt.get("stage_id"),
+                    attempt.get("execution_id"),
+                    str(attempt["action"]),
+                    str(attempt["status"]),
+                    int(attempt.get("attempt_order") or 1),
+                    attempt.get("eligibility_reason"),
+                    attempt.get("verification_result"),
+                    attempt.get("requested_provider"),
+                    attempt.get("actual_provider"),
+                    attempt.get("requested_model"),
+                    attempt.get("actual_model"),
+                    1 if attempt.get("requires_human_intervention") else 0,
+                    str(attempt.get("correlation_id") or f"corr-{uuid.uuid4().hex[:12]}"),
+                    str(attempt.get("started_at") or utc_now().isoformat()),
+                    attempt.get("completed_at"),
+                    _json_dumps_safe(attempt.get("details") or {}),
+                ),
+            )
+
+    def list_recovery_attempts(
+        self,
+        *,
+        workflow_id: str | None = None,
+        failure_id: str | None = None,
+        project_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List persisted recovery attempts optionally filtered by workflow, failure, or project."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM recovery_attempts
+                WHERE (? IS NULL OR workflow_id = ?)
+                  AND (? IS NULL OR failure_id = ?)
+                  AND (? IS NULL OR project_id = ?)
+                ORDER BY started_at DESC, attempt_order DESC
+                LIMIT ?
+                """,
+                (
+                    workflow_id,
+                    workflow_id,
+                    failure_id,
+                    failure_id,
+                    project_id,
+                    project_id,
+                    max(1, min(limit, 500)),
+                ),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["details"] = _json_loads_safe(d.pop("details_json", "{}"), {})
+            d["requires_human_intervention"] = bool(d["requires_human_intervention"])
+            out.append(d)
+        return out
+
+    def save_command_execution(self, record: dict[str, Any]) -> None:
+        """Persist or update a structured sandbox/validation command execution record."""
+        cmd_exec_id = str(record.get("command_exec_id") or f"cmdex-{uuid.uuid4().hex[:12]}")
+        safe_out = scrub_secrets(str(record.get("safe_output") or ""))[:4000] if record.get("safe_output") else None
+        val_passed_raw = record.get("validation_passed")
+        val_passed_int = None if val_passed_raw is None else (1 if bool(val_passed_raw) else 0)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO command_executions (
+                    command_exec_id, workflow_id, project_id, stage_id, work_item_id,
+                    execution_id, parent_tool_id, command_id, executable, arguments_json,
+                    sandbox_id, attempt, is_retry, status, exit_code, duration_ms,
+                    validation_passed, safe_output, started_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cmd_exec_id,
+                    record.get("workflow_id"),
+                    record.get("project_id"),
+                    record.get("stage_id"),
+                    record.get("work_item_id"),
+                    record.get("execution_id"),
+                    record.get("parent_tool_id"),
+                    record.get("command_id"),
+                    str(record.get("executable") or ""),
+                    _json_dumps_safe(list(record.get("arguments") or [])),
+                    record.get("sandbox_id"),
+                    int(record.get("attempt") or 1),
+                    1 if record.get("is_retry") else 0,
+                    str(record.get("status") or "completed"),
+                    record.get("exit_code"),
+                    record.get("duration_ms"),
+                    val_passed_int,
+                    safe_out,
+                    str(record.get("started_at") or utc_now().isoformat()),
+                    record.get("completed_at"),
+                ),
+            )
+
+    def list_command_executions(
+        self,
+        *,
+        workflow_id: str | None = None,
+        execution_id: str | None = None,
+        work_item_id: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """List persisted command execution records optionally filtered by workflow/execution/work_item."""
+        try:
+            with self.read_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM command_executions
+                    WHERE (? IS NULL OR workflow_id = ?)
+                      AND (? IS NULL OR execution_id = ?)
+                      AND (? IS NULL OR work_item_id = ?)
+                    ORDER BY started_at ASC
+                    LIMIT ?
+                    """,
+                    (
+                        workflow_id,
+                        workflow_id,
+                        execution_id,
+                        execution_id,
+                        work_item_id,
+                        work_item_id,
+                        max(1, min(limit, 1000)),
+                    ),
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["arguments"] = _json_loads_safe(d.pop("arguments_json", "[]"), [])
+            d["is_retry"] = bool(d.get("is_retry"))
+            if d.get("validation_passed") is not None:
+                d["validation_passed"] = bool(d["validation_passed"])
+            out.append(d)
+        return out
 
 
 __all__ = [

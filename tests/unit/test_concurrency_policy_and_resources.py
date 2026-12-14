@@ -26,7 +26,7 @@ def test_concurrency_policy_defaults_ceiling_and_invariant_validation() -> None:
     assert pol.enabled is True
     assert pol.max_concurrent_developers == 2
     assert HARD_MAX_CONCURRENT_DEVELOPERS == 4
-    assert pol.max_concurrent_agents == 2
+    assert pol.max_concurrent_agents == 4
     assert pol.max_concurrent_per_workflow == 2
     assert pol.max_concurrent_per_project == 2
     assert pol.max_concurrent_model_requests == 2

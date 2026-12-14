@@ -287,7 +287,7 @@ def test_doctor_cli_reports_healthy_and_corrupt_db_states(tmp_path: Path) -> Non
         res_ok = runner.invoke(studio_cli_app, ["doctor", "--db", str(db_file)])
     assert res_ok.exit_code == 0
     assert "[HEALTHY]" in res_ok.output
-    assert "schema v3/3" in res_ok.output
+    assert f"schema v{SCHEMA_VERSION}/{SCHEMA_VERSION}" in res_ok.output
     assert "UI static assets verified" in res_ok.output
 
     # Corrupt DB file causes [FAILED] with exit code 1

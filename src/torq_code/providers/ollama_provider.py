@@ -63,6 +63,7 @@ class OllamaProvider(BaseProvider):
         self._base_url = settings.ollama_base_url.rstrip("/")
         self._model_id = settings.ollama_model
         self._resolved_model_id: str | None = None
+        self._num_ctx = int(getattr(settings, "ollama_num_ctx", 16384) or 16384)
         self._timeout = float(
             settings.get_provider_timeout("ollama")
             if hasattr(settings, "get_provider_timeout")
@@ -81,6 +82,7 @@ class OllamaProvider(BaseProvider):
                 self._client = None
         self._settings = settings
         self._model_id = settings.ollama_model
+        self._num_ctx = int(getattr(settings, "ollama_num_ctx", 16384) or 16384)
         self._timeout = float(
             settings.get_provider_timeout("ollama")
             if hasattr(settings, "get_provider_timeout")
@@ -142,7 +144,11 @@ class OllamaProvider(BaseProvider):
         return messages
 
     def _inject_schema_instruction(
-        self, messages: list[dict[str, str]], tools: list[ToolDefinition] | None
+        self,
+        messages: list[dict[str, str]],
+        tools: list[ToolDefinition] | None,
+        *,
+        response_format_json: bool = False,
     ) -> list[dict[str, str]]:
         """Inject structured action schema into the system prompt for Ollama."""
         if tools:
@@ -161,6 +167,11 @@ class OllamaProvider(BaseProvider):
                 '{"action": "final_response", "text": "<your complete, structured markdown answer here>"}\n\n'
                 f"{tool_descriptions}\n\n"
                 "CRITICAL: Do NOT return a JSON Schema definition. Respond ONLY with a valid JSON object with action and either tool_arguments or text."
+            )
+        elif response_format_json:
+            schema_instruction = (
+                "Respond ONLY with a single raw JSON object that directly satisfies the requested output schema. "
+                "Output the target fields directly at the top level and do NOT output markdown prose."
             )
         else:
             schema_instruction = (
@@ -182,11 +193,12 @@ class OllamaProvider(BaseProvider):
         client: httpx.AsyncClient | None = None,
         requested_model: str | None = None,
     ) -> str:
-        """Resolve model name case-insensitively against installed Ollama models."""
+        """Resolve exact model name case-insensitively against installed Ollama models."""
         target = (requested_model or "").strip() or self._model_id
         if target == self._model_id and self._resolved_model_id:
             return self._resolved_model_id
 
+        models: list[str] | None = None
         try:
             should_close = False
             if client is None:
@@ -203,18 +215,25 @@ class OllamaProvider(BaseProvider):
                             if target == self._model_id:
                                 self._resolved_model_id = m
                             return m
-                    # Try matching prefix before tag or prefix with default tag
-                    target_base = target_lower.split(":")[0]
-                    for m in models:
-                        if m.lower().startswith(target_base):
-                            if target == self._model_id:
-                                self._resolved_model_id = m
-                            return m
+                    # Only match "<base>:<tag>" automatically when caller gave an untagged base name
+                    if ":" not in target_lower:
+                        for m in models:
+                            if m.lower().startswith(f"{target_lower}:"):
+                                if target == self._model_id:
+                                    self._resolved_model_id = m
+                                return m
             finally:
                 if should_close:
                     await client.aclose()
         except Exception:
             pass
+
+        if models is not None:
+            raise ProviderUnavailableError(
+                f"Ollama model '{target}' is not installed locally (available: {', '.join(models[:10]) or 'none'}). "
+                f"Pull it with `ollama pull {target}` or select an installed model.",
+                provider=self.name,
+            )
 
         return target
 
@@ -222,34 +241,53 @@ class OllamaProvider(BaseProvider):
         """Send inference request to local Ollama."""
         start = time.monotonic()
         requested_target = (request.model or "").strip() or self._model_id
+        response_format_json = bool(getattr(request, "response_format_json", False))
 
         try:
             messages = self._build_messages(request)
-            messages = self._inject_schema_instruction(messages, request.tools)
+            messages = self._inject_schema_instruction(
+                messages,
+                request.tools,
+                response_format_json=response_format_json,
+            )
 
             client = await self._get_client()
             model_name = await self._resolve_actual_model_name(client, requested_model=requested_target)
+            options: dict[str, Any] = {"num_ctx": self._num_ctx}
+            if request.temperature is not None:
+                options["temperature"] = request.temperature
+            if request.max_tokens is not None:
+                options["num_predict"] = int(request.max_tokens)
+
             payload: dict[str, Any] = {
                 "model": model_name,
                 "messages": messages,
                 "stream": False,
                 "format": "json",  # Request JSON output mode
+                "options": options,
             }
-
-            if request.temperature is not None:
-                payload["options"] = {"temperature": request.temperature}
 
             req_timeout = float(getattr(request, "timeout_seconds", None) or self._timeout or 300.0)
             response = await client.post(
                 f"{self._base_url}/api/chat",
                 json=payload,
-                timeout=req_timeout,
+                timeout=httpx.Timeout(req_timeout, connect=min(10.0, req_timeout)),
             )
             response.raise_for_status()
             data = response.json()
+            if isinstance(data, dict) and data.get("error"):
+                raise ProviderTransientError(
+                    f"Ollama returned error: {data['error']}",
+                    provider=self.name,
+                )
 
             latency_ms = (time.monotonic() - start) * 1000
-            return self._normalize_response(data, latency_ms)
+            return self._normalize_response(
+                data,
+                latency_ms,
+                model_name=model_name,
+                response_format_json=response_format_json,
+            )
 
         except httpx.ConnectError:
             raise ProviderUnavailableError(
@@ -258,9 +296,11 @@ class OllamaProvider(BaseProvider):
                 provider=self.name,
             )
         except httpx.TimeoutException:
+            eff_timeout = float(getattr(request, "timeout_seconds", None) or self._timeout or 300.0)
             raise ProviderTransientError(
-                f"Ollama request timed out after {self._timeout}s",
+                f"Ollama request timed out after {eff_timeout:g}s",
                 provider=self.name,
+                http_status=408,
             )
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
@@ -281,10 +321,22 @@ class OllamaProvider(BaseProvider):
                 provider=self.name,
             )
 
-    def _normalize_response(self, data: dict[str, Any], latency_ms: float) -> InferenceResponse:
+    def _normalize_response(
+        self,
+        data: dict[str, Any],
+        latency_ms: float,
+        *,
+        model_name: str | None = None,
+        response_format_json: bool = False,
+    ) -> InferenceResponse:
         """Parse Ollama's JSON response and normalize it."""
-        message = data.get("message", {})
-        content = message.get("content", "")
+        message = data.get("message", {}) if isinstance(data, dict) else {}
+        content = message.get("content", "") if isinstance(message, dict) else ""
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderResponseError(
+                "Ollama returned empty message content",
+                provider=self.name,
+            )
 
         # Try to parse as structured JSON action
         tool_calls: list[ToolCallRequest] = []
@@ -293,64 +345,87 @@ class OllamaProvider(BaseProvider):
 
         try:
             parsed = json.loads(content)
-            action = str(parsed.get("action", "")).strip()
-            tool_name = (
-                parsed.get("tool_name")
-                or parsed.get("tool")
-                or parsed.get("name")
-                or (action if action in {
-                    "list_files", "get_project_structure", "read_file", "search_in_files",
-                    "search_files", "search_code", "create_file", "write_file", "edit_file",
-                    "apply_patch", "delete_file", "delete_directory", "delete_directory_recursive",
-                    "create_directory", "rename_file", "run_pytest", "run_python_compile"
-                } else None)
-            )
-
-            if action == "tool_call" or tool_name or "tool_arguments" in parsed:
-                if not tool_name:
-                    tool_name = action
-                tool_args = next(
-                    (parsed[k] for k in ("tool_arguments", "arguments", "args") if k in parsed and isinstance(parsed[k], dict)),
-                    None,
+            if not isinstance(parsed, dict):
+                text = content
+                kind = ResponseKind.FINAL
+            else:
+                action = str(parsed.get("action", "")).strip()
+                tool_name = (
+                    parsed.get("tool_name")
+                    or parsed.get("tool")
+                    or parsed.get("name")
+                    or (action if action in {
+                        "list_files", "get_project_structure", "read_file", "search_in_files",
+                        "search_files", "search_code", "create_file", "write_file", "edit_file",
+                        "apply_patch", "delete_file", "delete_directory", "delete_directory_recursive",
+                        "create_directory", "rename_file", "run_pytest", "run_python_compile"
+                    } else None)
                 )
-                if tool_args is None:
-                    tool_args = {
-                        k: v for k, v in parsed.items()
-                        if k not in {"action", "tool_name", "tool", "name", "call_id", "rationale", "text", "tool_arguments", "arguments", "args"}
-                    }
-                if tool_name:
-                    tool_calls.append(ToolCallRequest(
-                        name=tool_name,
-                        arguments=tool_args,
-                    ))
-                    kind = ResponseKind.TOOL_CALLS
-                else:
+
+                if action == "tool_call" or (tool_name and (action == "tool_call" or "tool_arguments" in parsed or "arguments" in parsed)):
+                    if not tool_name:
+                        tool_name = action
+                    tool_args = next(
+                        (parsed[k] for k in ("tool_arguments", "arguments", "args") if k in parsed and isinstance(parsed[k], dict)),
+                        None,
+                    )
+                    if tool_args is None:
+                        tool_args = {
+                            k: v for k, v in parsed.items()
+                            if k not in {"action", "tool_name", "tool", "name", "call_id", "rationale", "text", "tool_arguments", "arguments", "args"}
+                        }
+                    if tool_name:
+                        tool_calls.append(ToolCallRequest(
+                            name=tool_name,
+                            arguments=tool_args,
+                        ))
+                        kind = ResponseKind.TOOL_CALLS
+                    else:
+                        text = content
+                        kind = ResponseKind.FINAL
+
+                elif action == "final_response":
+                    inner = parsed.get("text")
+                    if isinstance(inner, dict):
+                        text = json.dumps(inner)
+                    elif inner:
+                        text = str(inner)
+                    else:
+                        text = content
+                    kind = ResponseKind.FINAL
+
+                elif action == "clarification_needed":
+                    text = parsed.get("question") or parsed.get("text") or content
+                    kind = ResponseKind.CLARIFICATION
+
+                elif action == "approval_required":
+                    text = parsed.get("reason") or parsed.get("text") or content
+                    kind = ResponseKind.CLARIFICATION
+
+                elif "properties" in parsed and "type" in parsed and "$schema" in str(parsed):
+                    # Model echoed raw schema instead of generating response — trigger retry/failover
+                    logger.warning("Ollama returned raw schema definition")
+                    raise ProviderResponseError(
+                        "Ollama echoed JSON schema instead of generating a valid response",
+                        provider=self.name,
+                    )
+
+                elif response_format_json:
+                    # Preserve full structured JSON object intact without unwrapping subkeys like summary/text
                     text = content
                     kind = ResponseKind.FINAL
 
-            elif action == "final_response" or ("summary" in parsed and "action" not in parsed):
-                text = parsed.get("summary") or parsed.get("text") or content
-                kind = ResponseKind.FINAL
+                elif "summary" in parsed and len(parsed) == 1 and isinstance(parsed.get("summary"), str):
+                    text = parsed["summary"]
+                    kind = ResponseKind.FINAL
 
-            elif action == "clarification_needed":
-                text = parsed.get("question") or parsed.get("text") or content
-                kind = ResponseKind.CLARIFICATION
+                elif "text" in parsed and len(parsed) <= 2 and isinstance(parsed.get("text"), str):
+                    text = parsed["text"]
+                    kind = ResponseKind.FINAL
 
-            elif action == "approval_required":
-                text = parsed.get("reason") or parsed.get("text") or content
-                kind = ResponseKind.CLARIFICATION
-
-            elif "properties" in parsed and "type" in parsed:
-                # Model echoed raw schema instead of generating response — trigger retry/failover
-                logger.warning("Ollama returned raw schema definition")
-                raise ProviderResponseError(
-                    "Ollama echoed JSON schema instead of generating a valid response",
-                    provider=self.name,
-                )
-
-            else:
-                text = parsed.get("text") or parsed.get("summary") or parsed.get("explanation") or content
-                kind = ResponseKind.FINAL
+                else:
+                    text = content
+                    kind = ResponseKind.FINAL
 
         except (json.JSONDecodeError, TypeError, KeyError):
             # Non-JSON response — treat as final text
@@ -358,7 +433,7 @@ class OllamaProvider(BaseProvider):
             kind = ResponseKind.FINAL
             logger.debug("Ollama returned non-JSON response, treating as final text")
 
-        # Token usage from Ollama
+        # Token usage & timing diagnostics from Ollama (helps observe CPU/GPU offload latency)
         usage = None
         if "prompt_eval_count" in data or "eval_count" in data:
             usage = TokenUsage(
@@ -366,17 +441,35 @@ class OllamaProvider(BaseProvider):
                 completion_tokens=data.get("eval_count"),
                 total_tokens=(data.get("prompt_eval_count") or 0) + (data.get("eval_count") or 0),
             )
+        safe_diag: dict[str, str] = {}
+        if isinstance(data, dict):
+            for key in ("load_duration", "prompt_eval_duration", "eval_duration", "total_duration"):
+                val = data.get(key)
+                if isinstance(val, (int, float)) and val >= 0:
+                    safe_diag[f"{key}_ms"] = f"{val / 1_000_000.0:.2f}"
 
         return InferenceResponse(
             provider=self.name,
-            model=self._model_id,
+            model=data.get("model") or model_name or self._model_id,
             kind=kind,
             tool_calls=tool_calls,
             text=text,
             finish_reason="stop",
             usage=usage,
             latency_ms=latency_ms,
+            safe_diagnostics=safe_diag,
         )
+
+    async def probe_status(self, force: bool = False) -> tuple[str, str]:
+        """Lightweight zero-token check for Ollama availability and configured model."""
+        if not self.is_configured():
+            return ("not_configured", "Ollama URL missing")
+        health = await self.health_check()
+        if health == ProviderHealth.HEALTHY:
+            return ("reachable", f"Local endpoint reachable ({self._resolved_model_id or self._model_id})")
+        if health == ProviderHealth.DEGRADED:
+            return ("model_unavailable", f"Ollama running but model '{self._model_id}' not installed")
+        return ("temporarily_unavailable", f"Cannot connect to Ollama at {self._base_url}")
 
     async def health_check(self) -> ProviderHealth:
         """Check if Ollama is running and the model is available."""
@@ -391,9 +484,9 @@ class OllamaProvider(BaseProvider):
 
                 # Check if the configured model is available (case-insensitive)
                 models = [m.get("name", "") for m in data.get("models", [])]
-                model_base = self._model_id.split(":")[0].lower()
+                target_lower = self._model_id.lower()
                 for m in models:
-                    if m.lower() == self._model_id.lower() or m.lower().startswith(model_base):
+                    if m.lower() == target_lower or (":" not in target_lower and m.lower().startswith(f"{target_lower}:")):
                         self._resolved_model_id = m
                         return ProviderHealth.HEALTHY
 

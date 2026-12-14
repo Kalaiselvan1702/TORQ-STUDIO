@@ -44,9 +44,12 @@ def test_budget_clamps_to_global_studio_safety_limits() -> None:
     settings = StudioSettings(
         _env_file=None,
         studio_max_agent_iterations=6,
+        max_agent_iterations=10,
         agent_execution_timeout_seconds=120,
         model_request_timeout_seconds=45,
         max_repair_attempts=1,
+        studio_schema_repair_attempts=2,
+        max_tool_calls_per_execution=4,
     )
     requested = ExecutionBudget(
         max_iterations=50,
@@ -59,6 +62,7 @@ def test_budget_clamps_to_global_studio_safety_limits() -> None:
     assert clamped.max_iterations == 6
     assert clamped.max_wall_clock_seconds == 120.0
     assert clamped.request_timeout_seconds == 45.0
+    assert clamped.max_tool_calls == 4
     assert clamped.max_schema_repair_attempts == 1
 
 

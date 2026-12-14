@@ -88,11 +88,11 @@ def default_specialist_model_preferences() -> ModelPreference:
 def default_specialist_budget() -> ExecutionBudget:
     """Return expanded bounded execution limits for planning & quality specialists."""
     return ExecutionBudget(
-        max_iterations=25,
-        max_tool_calls=60,
+        max_iterations=30,
+        max_tool_calls=40,
         max_wall_clock_seconds=900.0,
         request_timeout_seconds=180.0,
-        max_schema_repair_attempts=1,
+        max_schema_repair_attempts=2,
         max_context_chars=96_000,
         max_output_tokens=16384,
     )

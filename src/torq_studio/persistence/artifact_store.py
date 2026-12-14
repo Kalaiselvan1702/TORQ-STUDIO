@@ -308,6 +308,55 @@ class ArtifactStore:
             metadata=_json_loads_safe(row["metadata_json"], {}),
         )
 
+    def update_lifecycle_status(
+        self,
+        artifact_id: str,
+        *,
+        version: int | None = None,
+        approval_status: str | None = None,
+        validation_status: str | None = None,
+        lifecycle_state: str | None = None,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> ArtifactEnvelope | None:
+        """Update non-content lifecycle state for an artifact version without mutating content/hash."""
+        current = self.get_artifact(artifact_id, version=version, verify_integrity=False)
+        if current is None:
+            return None
+
+        new_approval = approval_status if approval_status is not None else current.approval_status
+        new_validation = (
+            validation_status if validation_status is not None else current.validation_status
+        )
+        new_meta = dict(current.metadata)
+        if metadata_updates:
+            new_meta.update(metadata_updates)
+        if lifecycle_state is not None:
+            new_meta["lifecycle_state"] = str(lifecycle_state)
+        new_meta.setdefault("lifecycle_updated_at", utc_now().isoformat())
+
+        with self._store.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE artifact_versions
+                SET approval_status = ?,
+                    validation_status = ?,
+                    metadata_json = ?
+                WHERE artifact_id = ? AND version = ?
+                """,
+                (
+                    new_approval,
+                    new_validation,
+                    _json_dumps_safe(new_meta),
+                    current.artifact_id,
+                    current.version,
+                ),
+            )
+        return self.get_artifact(
+            current.artifact_id,
+            version=current.version,
+            verify_integrity=False,
+        )
+
     def export_to_workspace(
         self,
         artifact_id: str,

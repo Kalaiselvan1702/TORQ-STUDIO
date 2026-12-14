@@ -33,7 +33,13 @@ from torq_studio.runtime.events import (
     EVENT_OUTPUT_VALIDATION_STARTED,
     StudioEventEmitter,
 )
-from torq_studio.runtime.executor import AgentExecutor, ExecutionCancelledError, ExecutorOutcome
+from torq_studio.runtime.executor import (
+    AgentExecutor,
+    ExecutionCancelledError,
+    ExecutorOutcome,
+    count_provider_retry_metrics,
+    merge_attempt_history,
+)
 from torq_studio.runtime.permissions import ToolAuthorizationError
 from torq_studio.runtime.validator import StructuredOutputValidator, _validate_against_json_schema
 
@@ -143,7 +149,9 @@ class BaseAgent(ABC):
                     errors=domain_errors,
                     repair_attempted=repaired,
                     repair_feedback=self.validator._build_repair_feedback(
-                        domain_errors, self.definition.output_schema
+                        domain_errors,
+                        self.definition.output_schema,
+                        raw_output=raw_output,
                     ),
                 )
         return val_res
@@ -298,6 +306,7 @@ class BaseAgent(ABC):
                 tool_calls_used=tracker.tool_calls_used,
                 errors=errors or [],
                 validation_status=validation_status,
+                budget_summary=tracker.to_summary(),
                 attempt_id=outcome.attempt_id if outcome and outcome.attempt_id else telemetry_sink.get("attempt_id"),
                 attempt_order=outcome.attempt_order if outcome else int(telemetry_sink.get("attempt_order") or 1),
                 prompt_tokens=outcome.prompt_tokens if outcome else telemetry_sink.get("prompt_tokens"),
@@ -386,9 +395,52 @@ class BaseAgent(ABC):
                 cancellation_event=cancellation_event,
                 approved_tools=approved_tools,
                 telemetry_sink=telemetry_sink,
+                release_sticky=False,
             )
 
-            # 5. Validate structured output + up to one bounded schema repair
+            def _accumulate_outcome(base: ExecutorOutcome, nxt: ExecutorOutcome) -> ExecutorOutcome:
+                p_tok = (base.prompt_tokens or 0) + (nxt.prompt_tokens or 0)
+                c_tok = (base.completion_tokens or 0) + (nxt.completion_tokens or 0)
+                t_tok = (base.total_tokens or 0) + (nxt.total_tokens or 0)
+                has_tok = any(
+                    v is not None
+                    for v in (
+                        base.prompt_tokens,
+                        nxt.prompt_tokens,
+                        base.completion_tokens,
+                        nxt.completion_tokens,
+                        base.total_tokens,
+                        nxt.total_tokens,
+                    )
+                )
+                combined_attempts = merge_attempt_history(
+                    base.failover_history, nxt.failover_history
+                )
+                return ExecutorOutcome(
+                    raw_output=nxt.raw_output,
+                    messages=nxt.messages,
+                    requested_provider=base.requested_provider or nxt.requested_provider,
+                    requested_model=base.requested_model or nxt.requested_model,
+                    actual_provider=nxt.actual_provider,
+                    actual_model=nxt.actual_model,
+                    fallback_used=bool(base.fallback_used or nxt.fallback_used),
+                    fallback_reason=nxt.fallback_reason or base.fallback_reason,
+                    attempt_id=nxt.attempt_id or base.attempt_id,
+                    attempt_order=len(combined_attempts) if combined_attempts else nxt.attempt_order,
+                    prompt_tokens=p_tok if has_tok else None,
+                    completion_tokens=c_tok if has_tok else None,
+                    total_tokens=t_tok if has_tok else None,
+                    http_status=nxt.http_status if nxt.http_status is not None else base.http_status,
+                    retry_count=count_provider_retry_metrics(combined_attempts)[
+                        "failed_provider_attempts"
+                    ],
+                    rate_limit=nxt.rate_limit or base.rate_limit,
+                    failover_history=combined_attempts,
+                    model_request_ms=round(base.model_request_ms + nxt.model_request_ms, 2),
+                    tool_execution_ms=round(base.tool_execution_ms + nxt.tool_execution_ms, 2),
+                )
+
+            # 5. Validate structured output + bounded multi-attempt schema repair loop
             t_val = time.monotonic()
             self.emitter.emit(
                 invocation,
@@ -399,23 +451,47 @@ class BaseAgent(ABC):
             val_res = self._validate_with_domain_checks(
                 invocation, outcome.raw_output, repaired=False
             )
+            if not val_res.valid and telemetry_sink is not None:
+                from torq_code.ui.session_store import scrub_secrets
 
-            if not val_res.valid and tracker.budget.max_schema_repair_attempts > 0:
+                telemetry_sink.setdefault(
+                    "original_invalid_output",
+                    str(scrub_secrets((outcome.raw_output or "")[:2000])),
+                )
+                telemetry_sink["validation_errors_initial"] = list(val_res.errors[:15])
+
+            while (
+                not val_res.valid
+                and tracker.repairs_used < tracker.budget.max_schema_repair_attempts
+            ):
                 self.emitter.emit(
                     invocation,
                     EVENT_OUTPUT_VALIDATION_FAILED,
-                    message="Initial output failed validation; attempting bounded repair",
-                    data={"errors": val_res.errors, "agent_version": self.definition.version},
+                    message=(
+                        f"Output failed validation (repair {tracker.repairs_used + 1}/"
+                        f"{tracker.budget.max_schema_repair_attempts})"
+                    ),
+                    data={
+                        "errors": val_res.errors[:15],
+                        "error_count": len(val_res.errors),
+                        "repair_attempt": tracker.repairs_used + 1,
+                        "agent_version": self.definition.version,
+                    },
                 )
                 tracker.consume_repair()
+                base_msgs = [
+                    m
+                    for m in outcome.messages
+                    if m.role != MessageRole.ASSISTANT or m.tool_calls
+                ]
                 repair_messages = [
-                    *outcome.messages,
+                    *base_msgs,
                     ConversationMessage(
                         role=MessageRole.ASSISTANT,
-                        content=outcome.raw_output or "",
+                        content=(outcome.raw_output or "")[:3500],
                     ),
                 ]
-                outcome = await self.executor.run_repair(
+                repair_outcome = await self.executor.run_repair(
                     self.definition,
                     invocation,
                     context,
@@ -424,7 +500,20 @@ class BaseAgent(ABC):
                     tracker,
                     cancellation_event=cancellation_event,
                     telemetry_sink=telemetry_sink,
+                    release_sticky=False,
+                    preferred_provider=outcome.actual_provider,
+                    preferred_model=outcome.actual_model,
                 )
+                outcome = _accumulate_outcome(outcome, repair_outcome)
+                if telemetry_sink is not None:
+                    if outcome.prompt_tokens is not None:
+                        telemetry_sink["prompt_tokens"] = outcome.prompt_tokens
+                    if outcome.completion_tokens is not None:
+                        telemetry_sink["completion_tokens"] = outcome.completion_tokens
+                    if outcome.total_tokens is not None:
+                        telemetry_sink["total_tokens"] = outcome.total_tokens
+                    telemetry_sink["failover_history"] = list(outcome.failover_history)
+                    telemetry_sink["retry_count"] = outcome.retry_count
                 val_res = self._validate_with_domain_checks(
                     invocation, outcome.raw_output, repaired=True
                 )
@@ -433,7 +522,10 @@ class BaseAgent(ABC):
                         invocation,
                         EVENT_OUTPUT_REPAIRED,
                         message="Structured output repaired and validated",
-                        data={"agent_version": self.definition.version},
+                        data={
+                            "agent_version": self.definition.version,
+                            "repair_attempts_used": tracker.repairs_used,
+                        },
                     )
             timing_ms["validation_ms"] = round((time.monotonic() - t_val) * 1000.0, 2)
 
@@ -442,7 +534,11 @@ class BaseAgent(ABC):
                     invocation,
                     EVENT_OUTPUT_VALIDATION_FAILED,
                     message="Structured output validation failed",
-                    data={"errors": val_res.errors, "agent_version": self.definition.version},
+                    data={
+                        "errors": val_res.errors,
+                        "agent_version": self.definition.version,
+                        "original_invalid_output": telemetry_sink.get("original_invalid_output", ""),
+                    },
                 )
                 details = [
                     AgentErrorDetail(
@@ -514,12 +610,17 @@ class BaseAgent(ABC):
                     telemetry_sink["rate_limit"] = exc.rate_limit
                 attempts_err = getattr(exc, "_provider_attempts", None)
                 if isinstance(attempts_err, list) and attempts_err:
-                    telemetry_sink["failover_history"] = attempts_err
-                    telemetry_sink["attempt_id"] = attempts_err[-1].get("attempt_id")
-                    telemetry_sink["attempt_order"] = len(attempts_err)
-                    telemetry_sink["retry_count"] = max(0, len(attempts_err) - 1)
-                    telemetry_sink["actual_provider"] = attempts_err[-1].get("provider")
-                    telemetry_sink["actual_model"] = attempts_err[-1].get("model")
+                    merged_err = merge_attempt_history(
+                        telemetry_sink.get("failover_history"), attempts_err
+                    )
+                    telemetry_sink["failover_history"] = merged_err
+                    telemetry_sink["attempt_id"] = merged_err[-1].get("attempt_id")
+                    telemetry_sink["attempt_order"] = len(merged_err)
+                    telemetry_sink["retry_count"] = count_provider_retry_metrics(
+                        merged_err
+                    )["failed_provider_attempts"]
+                    telemetry_sink["actual_provider"] = merged_err[-1].get("provider")
+                    telemetry_sink["actual_model"] = merged_err[-1].get("model")
             terminal_evt = (
                 EVENT_EXECUTION_CANCELLED
                 if status == AgentStatus.CANCELLED
@@ -552,6 +653,8 @@ class BaseAgent(ABC):
                 model=result.actual_model,
             )
             return result
+        finally:
+            self.executor.release_run(invocation.execution_id)
 
 
 __all__ = ["BaseAgent"]

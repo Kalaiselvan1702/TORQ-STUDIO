@@ -6,15 +6,23 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from torq_studio.orchestration.events import EVENT_WORKFLOW_RECOVERY_REQUIRED, WorkflowEventBus
+from torq_studio.errors import WorkflowError
+from torq_studio.orchestration.events import (
+    EVENT_RECOVERY_BLOCKED,
+    EVENT_WORKFLOW_RECOVERY_REQUIRED,
+    WorkflowEventBus,
+)
 from torq_studio.orchestration.models import (
     ApprovalStatus,
+    ProjectStatus,
     StageStatus,
     WorkflowRun,
     WorkflowStatus,
     WorkItemStatus,
 )
 from torq_studio.orchestration.state_machine import WorkflowStateMachine
+from torq_studio.recovery.engine import SelfHealingRecoveryEngine
+from torq_studio.recovery.taxonomy import FailureErrorCode
 
 if TYPE_CHECKING:
     from torq_studio.orchestration.approval_manager import ApprovalManager
@@ -48,6 +56,7 @@ class RecoveryManager:
         self._approvals = approval_manager
         self._events = event_bus
         self._concurrency_recovery = concurrency_recovery
+        self._self_healing = SelfHealingRecoveryEngine(store, event_bus)
 
     def recover_all(self) -> list[WorkflowRecoveryReport]:
         """Scan all non-terminal workflow runs and classify/reconcile their state."""
@@ -70,6 +79,16 @@ class RecoveryManager:
             raise ValueError(f"Workflow '{workflow_id}' not found for recovery.")
 
         prev_status = run.status
+        project = self._store.get_project(run.project_id)
+        if project is None or project.status != ProjectStatus.ACTIVE:
+            return WorkflowRecoveryReport(
+                workflow_id=workflow_id,
+                previous_status=prev_status,
+                recovered_status=prev_status,
+                resumable=False,
+                reason="Owning project is archived or missing; workflow recovery is blocked.",
+            )
+
         stages = self._store.get_stages(workflow_id)
         items = self._store.get_work_items(workflow_id)
         executions = self._store.get_agent_executions(workflow_id)
@@ -168,6 +187,28 @@ class RecoveryManager:
                 evt,
                 message=f"Workflow '{workflow_id}' marked RECOVERY_REQUIRED",
             )
+            failure_rec = self._self_healing.detect_and_classify(
+                error_code=FailureErrorCode.WORKFLOW_INTERRUPTED_STAGE,
+                message=run.failure_reason,
+                project_id=run.project_id,
+                workflow_id=workflow_id,
+                stage_id=run.current_stage_id,
+                execution_id=interrupted_exec_ids[0] if interrupted_exec_ids else None,
+                diagnostics={
+                    "interrupted_execution_ids": interrupted_exec_ids,
+                    "running_work_items": [wi.work_item_id for wi in running_items],
+                },
+            )
+            self._events.emit(
+                workflow_id=workflow_id,
+                project_id=run.project_id,
+                stage_id=run.current_stage_id,
+                event_type=EVENT_RECOVERY_BLOCKED,
+                actor_type="recovery_engine",
+                actor_id="recovery_manager",
+                message="Startup recovery paused for explicit operator acknowledgement",
+                safe_metadata={"failure_id": failure_rec.failure_id},
+            )
             return WorkflowRecoveryReport(
                 workflow_id=workflow_id,
                 previous_status=prev_status,
@@ -199,6 +240,12 @@ class RecoveryManager:
         run = self._store.get_workflow_run(workflow_id)
         if run is None:
             raise ValueError(f"Workflow '{workflow_id}' not found.")
+        project = self._store.get_project(run.project_id)
+        if project is None or project.status != ProjectStatus.ACTIVE:
+            raise WorkflowError(
+                f"Cannot acknowledge recovery for archived or missing project '{run.project_id}'.",
+                workflow_id=workflow_id,
+            )
         if reset_interrupted_items:
             for wi in self._store.get_work_items(workflow_id):
                 if wi.status == WorkItemStatus.RUNNING:

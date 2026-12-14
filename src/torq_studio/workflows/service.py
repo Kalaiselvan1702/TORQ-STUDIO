@@ -218,14 +218,20 @@ class FullSDLCFactoryService:
         actor_id: str = "user",
         reason: str | None = None,
         resume: bool = True,
+        manual_recovery: bool = False,
+        confirmed: bool = False,
+        idempotency_key: str | None = None,
     ) -> WorkflowRun:
-        """Reset a failed stage for bounded retry and optionally resume workflow execution."""
+        """Reset a failed stage for bounded retry or manual recovery and optionally resume."""
         run, _stage = self.orchestrator.retry_failed_stage(
             workflow_id,
             stage_id,
             actor_type="user",
             actor_id=actor_id,
             reason=reason,
+            manual_recovery=manual_recovery,
+            confirmed=confirmed,
+            idempotency_key=idempotency_key,
         )
         if resume:
             return await self.orchestrator.resume_workflow(workflow_id, actor_id=actor_id)

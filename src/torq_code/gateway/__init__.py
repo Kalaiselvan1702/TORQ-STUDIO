@@ -57,12 +57,17 @@ class InferenceRequest(BaseModel):
     provider_order: list[str] | None = None  # Immutable per-request failover cascade override
     allow_cloud_inference: bool | None = None  # Immutable per-request cloud consent override
     allow_cloud_code_context: bool | None = None  # Immutable per-request cloud code-context consent
+    allow_paid_providers: bool | None = None  # Explicit per-request override for paid providers
+    requires_paid_provider: bool = False  # True when call targets a billable endpoint/tier
     contains_code_context: bool = False  # True when messages include workspace source snippets/files
     run_id: str | None = None  # Run identifier for concurrency-isolated stickiness
     timeout_seconds: float | None = None  # Effective per-provider timeout override
+    provider_timeouts: dict[str, float] | None = None  # Per-provider timeout map across failover cascade
     response_format_json: bool = False  # Prefer JSON object mode when supported and tools unused
+    output_schema: dict[str, Any] | None = None  # Optional compact JSON schema for native structured outputs
     strict_provider: bool = False  # True forbids silent failover when caller locks single provider
     telemetry_hook: Any | None = Field(default=None, exclude=True)  # Internal attempt recorder
+    cancel_event: Any | None = Field(default=None, exclude=True)  # Asyncio cancellation signal
 
 
 # ── Response Contracts ─────────────────────────────────────────────

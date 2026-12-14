@@ -42,7 +42,7 @@ def _srs_min() -> dict[str, Any]:
                 "objective_id": "OBJ-001",
                 "title": "CLI control",
                 "description": "Inspect status",
-                "success_indicator": "Exit code 0",
+                "success_indicator": "Clean CLI exit without error",
                 "confirmation_status": "confirmed",
             }
         ],

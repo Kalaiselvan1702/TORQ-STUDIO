@@ -4,18 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import uuid
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from torq_studio.config import StudioSettings
-from torq_studio.errors import WorkflowError, WorkflowTransitionError
+from torq_studio.errors import (
+    ApprovalRequiredError,
+    ConcurrencyError,
+    RetryBudgetExhaustedError,
+    WorkflowError,
+    WorkflowTransitionError,
+    WorkspaceSecurityError,
+)
 from torq_studio.orchestration.dependency_resolver import TaskDependencyResolver
 from torq_studio.orchestration.events import (
     EVENT_ARTIFACT_CREATED,
     EVENT_STAGE_BLOCKED,
     EVENT_STAGE_COMPLETED,
     EVENT_STAGE_FAILED,
+    EVENT_STAGE_MANUAL_RECOVERY_COMPLETED,
+    EVENT_STAGE_MANUAL_RECOVERY_REQUESTED,
     EVENT_STAGE_RETRIED,
     EVENT_STAGE_RETRY_REQUESTED,
     EVENT_STAGE_STARTED,
@@ -35,6 +46,7 @@ from torq_studio.orchestration.models import (
     ApprovalRequest,
     ApprovalStatus,
     ApprovalType,
+    ProjectStatus,
     StageStatus,
     WorkflowRun,
     WorkflowStage,
@@ -43,6 +55,7 @@ from torq_studio.orchestration.models import (
     WorkItemStatus,
     utc_now,
 )
+from torq_studio.recovery.engine import SelfHealingRecoveryEngine
 from torq_studio.orchestration.state_machine import (
     TERMINAL_WORKFLOW_STATES,
     WorkflowStateMachine,
@@ -89,6 +102,8 @@ class WorkflowEngine:
         self._concurrency_controller = concurrency_controller
         self._settings = settings or StudioSettings()
         self._pause_flags: set[str] = set()
+        self._retry_guard_lock = threading.Lock()
+        self._processed_retry_keys: dict[tuple[str, str, str], tuple[str, int, int]] = {}
 
     def _get_composition_service(self) -> WorkflowCompositionService:
         if self._composition_service is None:
@@ -619,6 +634,19 @@ class WorkflowEngine:
         self._pause_flags.discard(workflow_id)
         run = self._require_run(workflow_id)
 
+        project = self._store.get_project(run.project_id)
+        if project is None:
+            raise WorkflowError(
+                f"Project '{run.project_id}' for workflow '{workflow_id}' not found.",
+                workflow_id=workflow_id,
+            )
+        if project.status != ProjectStatus.ACTIVE:
+            raise WorkflowError(
+                f"Cannot execute workflow '{workflow_id}' for archived or inactive project "
+                f"'{run.project_id}'.",
+                workflow_id=workflow_id,
+            )
+
         if run.status in TERMINAL_WORKFLOW_STATES:
             raise WorkflowTransitionError(
                 f"Cannot run workflow '{workflow_id}' in terminal state '{run.status.value}'.",
@@ -865,12 +893,15 @@ class WorkflowEngine:
                 )
                 self._store.update_workflow_run(run)
 
+                exec_mode_label = (
+                    getattr(p_outcome, "execution_mode", None) or "sequential"
+                )
                 if p_outcome.cancelled:
                     return self.cancel_workflow(
                         workflow_id,
                         actor_type=actor_type,
                         actor_id=actor_id,
-                        reason=p_outcome.failure_reason or "parallel execution cancelled",
+                        reason=p_outcome.failure_reason or f"{exec_mode_label} execution cancelled",
                     )
                 if p_outcome.paused:
                     self._pause_flags.discard(workflow_id)
@@ -878,7 +909,7 @@ class WorkflowEngine:
                         workflow_id,
                         actor_type=actor_type,
                         actor_id=actor_id,
-                        reason=p_outcome.failure_reason or "parallel execution paused",
+                        reason=p_outcome.failure_reason or f"{exec_mode_label} execution paused",
                     )
                 if p_outcome.requires_human_attention:
                     self._approvals.create_approval_request(
@@ -897,7 +928,7 @@ class WorkflowEngine:
                         actor_id="workflow_engine",
                         reason=(
                             p_outcome.attention_reason
-                            or "parallel conflict or intervention required"
+                            or f"{exec_mode_label} conflict or intervention required"
                         ),
                     )
                     return self._transition_run(
@@ -907,11 +938,15 @@ class WorkflowEngine:
                         actor_id="workflow_engine",
                         reason=(
                             p_outcome.attention_reason
-                            or "parallel conflict or intervention required"
+                            or f"{exec_mode_label} conflict or intervention required"
                         ),
                     )
                 if not p_outcome.succeeded:
-                    err_text = p_outcome.failure_reason or "parallel implementation failed"
+                    err_text = (
+                        p_outcome.failure_reason.strip()
+                        if p_outcome.failure_reason and p_outcome.failure_reason.strip()
+                        else f"{exec_mode_label} implementation failed"
+                    )
                     self._transition_stage(
                         active_stage,
                         project.project_id,
@@ -1299,7 +1334,7 @@ class WorkflowEngine:
                         ),
                         timeout=remaining_stage_timeout,
                     )
-                except TimeoutError as exc:
+                except TimeoutError:
                     timeout_msg = (
                         f"Workflow stage '{active_stage.stage_id}' exceeded stage timeout "
                         f"of {stage_timeout_limit:g}s."
@@ -1408,6 +1443,24 @@ class WorkflowEngine:
                     err_text = (
                         exec_res.errors[0].message if exec_res.errors else exec_res.status.value
                     )
+                    SelfHealingRecoveryEngine(self._store, self._events).detect_and_classify(
+                        message=err_text,
+                        project_id=project.project_id,
+                        workflow_id=workflow_id,
+                        execution_id=exec_res.execution_id,
+                        stage_id=active_stage.stage_id,
+                        work_item_id=next_item.work_item_id,
+                        agent_id=next_item.assigned_agent_id,
+                        provider=exec_res.actual_provider or exec_res.requested_provider,
+                        model=exec_res.actual_model or exec_res.requested_model,
+                        http_status=exec_res.http_status,
+                        attempt_count=max(1, next_item.retry_count + 1),
+                        diagnostics={
+                            "error_category": exec_res.error_category,
+                            "timeout_stage": exec_res.timeout_stage,
+                            "validation_status": exec_res.validation_status.value,
+                        },
+                    )
                     self._transition_work_item(
                         next_item,
                         project.project_id,
@@ -1505,6 +1558,24 @@ class WorkflowEngine:
                 reason="stage completed",
                 event_type=EVENT_STAGE_COMPLETED,
             )
+            if active_stage.manual_retry_count > 0:
+                self._events.emit(
+                    workflow_id=workflow_id,
+                    project_id=project.project_id,
+                    stage_id=active_stage.stage_id,
+                    event_type=EVENT_STAGE_MANUAL_RECOVERY_COMPLETED,
+                    actor_type="orchestrator",
+                    actor_id="workflow_engine",
+                    safe_metadata={
+                        "manual_retries_used": active_stage.manual_retry_count,
+                        "automatic_retries_used": active_stage.retry_count,
+                        "output_artifact_ids": list(active_stage.output_artifact_ids),
+                    },
+                    message=(
+                        f"Manual recovery succeeded for stage '{active_stage.stage_id}' "
+                        f"(attempt {active_stage.manual_retry_count})."
+                    ),
+                )
 
     def _block_dependent_stages(
         self,
@@ -1533,26 +1604,16 @@ class WorkflowEngine:
                     blocked_ids.add(st.stage_id)
                     changed = True
 
-    def retry_failed_stage(
+    def inspect_retry_eligibility(
         self,
         workflow_id: str,
         stage_id: str,
-        *,
-        actor_type: str = "user",
-        actor_id: str = "user",
-        reason: str | None = None,
-    ) -> tuple[WorkflowRun, WorkflowStage]:
-        """Safely reset a failed stage & unblock downstream stages without deleting history."""
-        run = self._require_run(workflow_id)
-        if run.status in {WorkflowStatus.COMPLETED, WorkflowStatus.CANCELLED}:
-            raise WorkflowTransitionError(
-                f"Cannot retry stage '{stage_id}' on terminal workflow '{workflow_id}' "
-                f"in state '{run.status.value}'.",
-                workflow_id=workflow_id,
-                from_state=run.status.value,
-                to_state=WorkflowStatus.READY.value,
-            )
+    ) -> dict[str, Any]:
+        """Classify failure causes and evaluate automatic vs manual retry eligibility."""
+        from torq_studio.recovery.taxonomy import classify_failure
 
+        run = self._require_run(workflow_id)
+        project = self._store.get_project(run.project_id)
         stages = self._store.get_stages(workflow_id)
         target_stage = next((st for st in stages if st.stage_id == stage_id), None)
         if target_stage is None:
@@ -1562,117 +1623,467 @@ class WorkflowEngine:
                 stage=stage_id,
                 safe_detail="stage not found",
             )
+
+        approvals = self._approvals.get_approval_history(workflow_id)
+        active_leases = self._store.list_execution_leases(
+            workflow_id=workflow_id, status="active"
+        )
+        executions = [
+            ex
+            for ex in self._store.get_agent_executions(workflow_id)
+            if str(ex.get("stage_id") or "") == stage_id
+        ]
+        failure_records = [
+            fr
+            for fr in self._store.list_failure_records(workflow_id=workflow_id)
+            if fr.get("stage_id") in (stage_id, None)
+        ]
+
+        max_auto = int(getattr(self._settings, "max_workflow_retries", 3) or 3)
+        max_manual = int(getattr(self._settings, "max_manual_stage_retries", 5) or 5)
+        auto_used = int(target_stage.retry_count)
+        manual_used = int(target_stage.manual_retry_count)
+
+        hard_blocks: list[str] = []
+        warnings: list[str] = []
+
+        if project is None or project.status != ProjectStatus.ACTIVE:
+            hard_blocks.append("Project is archived or missing.")
+        elif not Path(project.workspace_root).is_dir():
+            hard_blocks.append(f"Workspace directory not found: {project.workspace_root}")
+
+        if run.status in {WorkflowStatus.COMPLETED, WorkflowStatus.CANCELLED}:
+            hard_blocks.append(f"Workflow is in terminal state '{run.status.value}'.")
+
         if target_stage.status != StageStatus.FAILED:
-            raise WorkflowTransitionError(
-                f"Stage '{stage_id}' is in state '{target_stage.status.value}', not 'failed'.",
-                workflow_id=workflow_id,
-                from_state=target_stage.status.value,
-                to_state=StageStatus.READY.value,
+            hard_blocks.append(
+                f"Stage '{stage_id}' is currently '{target_stage.status.value}', not 'failed'."
             )
 
-        # Reject retry if a human explicitly REJECTED the stage gate
-        for apr in self._approvals.get_approval_history(workflow_id):
-            if apr.stage_id == stage_id and apr.status == ApprovalStatus.REJECTED:
-                raise WorkflowTransitionError(
-                    f"Stage '{stage_id}' was rejected by human approval '{apr.approval_id}' "
-                    "and cannot be retried without creating a new workflow.",
+        if active_leases or run.status == WorkflowStatus.RUNNING or any(
+            st.status == StageStatus.RUNNING for st in stages
+        ):
+            hard_blocks.append("Another execution or active lease is already in progress.")
+
+        rejected = next(
+            (
+                a
+                for a in approvals
+                if a.stage_id == stage_id and a.status == ApprovalStatus.REJECTED
+            ),
+            None,
+        )
+        if rejected is not None:
+            hard_blocks.append(
+                f"Stage gate '{rejected.approval_id}' was explicitly rejected by human review."
+            )
+
+        for art_id in target_stage.input_artifact_ids:
+            env = self._artifact_store.get_artifact(art_id)
+            if env is None:
+                hard_blocks.append(f"Required approved input artifact '{art_id}' is missing.")
+
+        last_exec = executions[-1] if executions else None
+        last_error_text = (
+            (last_exec.get("error_summary") if isinstance(last_exec, dict) else None)
+            or run.failure_reason
+            or ""
+        )
+        latest_fr = failure_records[0] if failure_records else None
+        if latest_fr is not None:
+            error_code = str(latest_fr.get("error_code") or "")
+            category = str(latest_fr.get("category") or "")
+            retryable = bool(latest_fr.get("retryable"))
+            recoverable = bool(latest_fr.get("recovery_eligible", True))
+            if not last_error_text:
+                last_error_text = str(latest_fr.get("summary") or "")
+        elif last_error_text:
+            classified = classify_failure(
+                message=last_error_text,
+                workflow_id=workflow_id,
+                stage_id=stage_id,
+            )
+            error_code = classified.error_code.value
+            category = classified.category.value
+            retryable = classified.retryable
+            recoverable = classified.recovery_eligible
+        else:
+            error_code = "UNKNOWN"
+            category = "workflow"
+            retryable = True
+            recoverable = True
+
+        err_l = last_error_text.lower()
+        if "401" in err_l or "unauthorized" in err_l or "api key" in err_l or "auth" in error_code.lower():
+            warnings.append(
+                "Original failure involved provider credentials or authentication (HTTP 401). "
+                "Verify API keys before running manual recovery."
+            )
+        elif "429" in err_l or "rate limit" in err_l or "quota" in err_l:
+            warnings.append(
+                "Original failure involved provider rate limiting (HTTP 429). "
+                "Respect Retry-After cooldowns before triggering another inference run."
+            )
+        elif "ollama" in err_l and "timeout" in err_l:
+            warnings.append(
+                "Original failure hit an Ollama local inference timeout. "
+                "Verify local Ollama runtime responsiveness and configured timeout budget."
+            )
+        elif "docker" in err_l:
+            warnings.append(
+                "Original failure referenced Docker sandbox availability. "
+                "Verify Docker Desktop / daemon status before retrying execution."
+            )
+        elif "permission" in err_l or "policy" in err_l:
+            warnings.append(
+                "Original failure involved a command or workspace policy rejection; "
+                "remediation may require environment or plan adjustment."
+            )
+
+        auto_exhausted = auto_used >= max_auto
+        manual_exhausted = manual_used >= max_manual
+        if auto_exhausted:
+            warnings.append(
+                f"Bounded automatic retries exhausted ({auto_used}/{max_auto}). "
+                "Explicit user-confirmed manual recovery is required."
+            )
+        if manual_exhausted:
+            hard_blocks.append(
+                f"Manual recovery budget exhausted ({manual_used}/{max_manual})."
+            )
+
+        return {
+            "workflow_id": workflow_id,
+            "stage_id": stage_id,
+            "stage_name": target_stage.name,
+            "stage_status": target_stage.status.value,
+            "automatic_retries_used": auto_used,
+            "max_automatic_retries": max_auto,
+            "automatic_retries_exhausted": auto_exhausted,
+            "automatic_retry_available": (not hard_blocks) and (not auto_exhausted),
+            "manual_retries_used": manual_used,
+            "max_manual_retries": max_manual,
+            "manual_recovery_available": (not hard_blocks) and (not manual_exhausted),
+            "requires_confirmation": auto_exhausted and (not hard_blocks) and (not manual_exhausted),
+            "failure_error_code": error_code,
+            "failure_category": category,
+            "retryable": retryable,
+            "recoverable": recoverable,
+            "original_failure": run.failure_reason or last_error_text or None,
+            "last_observed_cause": last_error_text or None,
+            "latest_execution_id": (
+                last_exec.get("execution_id") if isinstance(last_exec, dict) else None
+            ),
+            "execution_count": len(executions),
+            "blocked_reasons": hard_blocks,
+            "blocked_reason": hard_blocks[0] if hard_blocks else None,
+            "warnings": warnings,
+            "reuses_approved_artifacts": list(target_stage.input_artifact_ids),
+        }
+
+    def retry_failed_stage(
+        self,
+        workflow_id: str,
+        stage_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "user",
+        reason: str | None = None,
+        manual_recovery: bool = False,
+        confirmed: bool = False,
+        idempotency_key: str | None = None,
+    ) -> tuple[WorkflowRun, WorkflowStage]:
+        """Reset a failed stage cleanly, separating bounded auto retries from manual recovery."""
+        clean_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        with self._retry_guard_lock:
+            run = self._require_run(workflow_id)
+            if clean_key is not None and (
+                (workflow_id, stage_id, clean_key) in self._processed_retry_keys
+                or run.metadata.get("last_retry_idempotency_key") == clean_key
+            ):
+                stages_now = self._store.get_stages(workflow_id)
+                cur_stage = next((st for st in stages_now if st.stage_id == stage_id), None)
+                if cur_stage is not None:
+                    return run, cur_stage
+
+            project = self._store.get_project(run.project_id)
+            if project is None or project.status != ProjectStatus.ACTIVE:
+                raise WorkflowError(
+                    f"Cannot retry stage '{stage_id}' for archived or missing project '{run.project_id}'.",
                     workflow_id=workflow_id,
-                    from_state=StageStatus.FAILED.value,
-                    to_state=StageStatus.READY.value,
+                    stage=stage_id,
+                    safe_detail="recovery blocked: project inactive",
+                )
+            ws_dir = Path(project.workspace_root)
+            if not ws_dir.exists() or not ws_dir.is_dir():
+                raise WorkspaceSecurityError(
+                    f"Authorized workspace directory missing: '{project.workspace_root}'.",
+                    path=project.workspace_root,
+                    safe_detail="recovery blocked: workspace unavailable",
+                )
+            if run.status in {WorkflowStatus.COMPLETED, WorkflowStatus.CANCELLED}:
+                raise WorkflowTransitionError(
+                    f"Cannot retry stage '{stage_id}' on terminal workflow '{workflow_id}' "
+                    f"in state '{run.status.value}'.",
+                    workflow_id=workflow_id,
+                    from_state=run.status.value,
+                    to_state=WorkflowStatus.READY.value,
+                    safe_detail="recovery blocked: terminal workflow",
                 )
 
-        max_retries = int(getattr(self._settings, "max_workflow_retries", 3) or 3)
-        if target_stage.retry_count >= max_retries:
-            raise WorkflowTransitionError(
-                f"Stage '{stage_id}' exceeded maximum bounded retries "
-                f"({target_stage.retry_count}/{max_retries}).",
-                workflow_id=workflow_id,
-                from_state=StageStatus.FAILED.value,
-                to_state=StageStatus.READY.value,
+            stages = self._store.get_stages(workflow_id)
+            target_stage = next((st for st in stages if st.stage_id == stage_id), None)
+            if target_stage is None:
+                raise WorkflowError(
+                    f"Stage '{stage_id}' not found on workflow '{workflow_id}'.",
+                    workflow_id=workflow_id,
+                    stage=stage_id,
+                    safe_detail="stage not found",
+                )
+
+            # Deterministically reconcile any orphaned 'running' agent executions on failed/terminal stages
+            from torq_studio.concurrency.recovery import ConcurrencyRecoveryService
+
+            ConcurrencyRecoveryService(
+                store=self._store,
+                artifact_store=self._artifact_store,
+                event_bus=self._events,
+            ).reconcile_orphaned_executions(workflow_id)
+
+            active_leases = self._store.list_execution_leases(
+                workflow_id=workflow_id, status="active"
             )
+            if (
+                active_leases
+                or run.status == WorkflowStatus.RUNNING
+                or any(st.status == StageStatus.RUNNING for st in stages)
+            ):
+                raise ConcurrencyError(
+                    f"Another execution is already active on workflow '{workflow_id}'.",
+                    workflow_id=workflow_id,
+                    safe_detail="execution already active",
+                )
 
-        retry_reason = reason or f"manual retry of failed stage '{stage_id}'"
-        previous_failure = run.failure_reason
-        self._events.emit(
-            workflow_id=workflow_id,
-            project_id=run.project_id,
-            stage_id=stage_id,
-            event_type=EVENT_STAGE_RETRY_REQUESTED,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            safe_metadata={
-                "retry_attempt": target_stage.retry_count + 1,
-                "max_workflow_retries": max_retries,
-                "previous_failure": previous_failure,
-            },
-            message=f"Retry requested for failed stage '{stage_id}'",
-        )
+            if target_stage.status != StageStatus.FAILED:
+                raise WorkflowTransitionError(
+                    f"Stage '{stage_id}' is in state '{target_stage.status.value}', not 'failed'.",
+                    workflow_id=workflow_id,
+                    from_state=target_stage.status.value,
+                    to_state=StageStatus.READY.value,
+                    safe_detail=(
+                        "execution already active"
+                        if target_stage.status in {StageStatus.READY, StageStatus.RUNNING}
+                        else "recovery blocked"
+                    ),
+                )
 
-        # Reset stage failed -> ready (increment retry_count, preserve artifacts/executions)
-        target_stage.retry_count += 1
-        target_stage.completed_at = None
-        target_stage = self._transition_stage(
-            target_stage,
-            run.project_id,
-            StageStatus.READY,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            reason=retry_reason,
-            event_type=EVENT_STAGE_RETRIED,
-        )
+            # Reject retry if a human explicitly REJECTED the stage gate
+            for apr in self._approvals.get_approval_history(workflow_id):
+                if apr.stage_id == stage_id and apr.status == ApprovalStatus.REJECTED:
+                    raise ApprovalRequiredError(
+                        f"Stage '{stage_id}' was rejected by human approval '{apr.approval_id}' "
+                        "and cannot be retried without creating a new workflow.",
+                        workflow_id=workflow_id,
+                        gate_id=apr.approval_id,
+                        stage=stage_id,
+                        safe_detail="human approval rejected",
+                    )
 
-        # Reset FAILED / BLOCKED work items in target stage cleanly
-        for wi in self._store.get_work_items(workflow_id, stage_id):
-            if wi.status == WorkItemStatus.FAILED:
-                wi.retry_count += 1
-                wi.completed_at = None
-                self._transition_work_item(
-                    wi,
-                    run.project_id,
-                    WorkItemStatus.READY,
+            for art_id in target_stage.input_artifact_ids:
+                if self._artifact_store.get_artifact(art_id) is None:
+                    raise WorkflowError(
+                        f"Required approved input artifact '{art_id}' is missing.",
+                        workflow_id=workflow_id,
+                        stage=stage_id,
+                        safe_detail="recovery blocked: missing artifact",
+                    )
+
+            max_retries = int(getattr(self._settings, "max_workflow_retries", 3) or 3)
+            max_manual = int(getattr(self._settings, "max_manual_stage_retries", 5) or 5)
+
+            if not manual_recovery:
+                if target_stage.retry_count >= max_retries:
+                    manual_avail = target_stage.manual_retry_count < max_manual
+                    raise RetryBudgetExhaustedError(
+                        f"Stage '{stage_id}' exceeded maximum bounded automatic retries "
+                        f"({target_stage.retry_count}/{max_retries}). "
+                        + (
+                            "Explicit manual stage recovery is available after confirmation."
+                            if manual_avail
+                            else f"Manual recovery budget ({target_stage.manual_retry_count}/{max_manual}) is also exhausted."
+                        ),
+                        workflow_id=workflow_id,
+                        stage=stage_id,
+                        from_state=StageStatus.FAILED.value,
+                        to_state=StageStatus.READY.value,
+                        automatic_retries_used=target_stage.retry_count,
+                        max_automatic_retries=max_retries,
+                        manual_retries_used=target_stage.manual_retry_count,
+                        max_manual_retries=max_manual,
+                        manual_recovery_available=manual_avail,
+                        recovery_blocked_reason=(
+                            None if manual_avail else "Manual recovery budget exhausted."
+                        ),
+                        safe_detail="retry budget exhausted",
+                    )
+            else:
+                if not confirmed:
+                    raise ApprovalRequiredError(
+                        "Explicit user confirmation is required before initiating manual stage recovery.",
+                        workflow_id=workflow_id,
+                        stage=stage_id,
+                        safe_detail="confirmation required",
+                    )
+                if target_stage.manual_retry_count >= max_manual:
+                    raise RetryBudgetExhaustedError(
+                        f"Stage '{stage_id}' exceeded bounded manual recovery attempts "
+                        f"({target_stage.manual_retry_count}/{max_manual}).",
+                        workflow_id=workflow_id,
+                        stage=stage_id,
+                        from_state=StageStatus.FAILED.value,
+                        to_state=StageStatus.READY.value,
+                        automatic_retries_used=target_stage.retry_count,
+                        max_automatic_retries=max_retries,
+                        manual_retries_used=target_stage.manual_retry_count,
+                        max_manual_retries=max_manual,
+                        manual_recovery_available=False,
+                        recovery_blocked_reason="Manual recovery budget exhausted.",
+                        safe_detail="manual retry budget exhausted",
+                    )
+
+            retry_reason = reason or (
+                f"user-confirmed manual recovery of failed stage '{stage_id}'"
+                if manual_recovery
+                else f"bounded retry of failed stage '{stage_id}'"
+            )
+            previous_failure = run.failure_reason
+            recovery_attempt_id = f"mrec-{uuid.uuid4().hex[:12]}" if manual_recovery else f"ret-{uuid.uuid4().hex[:12]}"
+
+            if manual_recovery:
+                target_stage.manual_retry_count += 1
+                self._events.emit(
+                    workflow_id=workflow_id,
+                    project_id=run.project_id,
+                    stage_id=stage_id,
+                    event_type=EVENT_STAGE_MANUAL_RECOVERY_REQUESTED,
                     actor_type=actor_type,
                     actor_id=actor_id,
-                    reason=retry_reason,
-                    event_type=EVENT_WORK_ITEM_READY,
+                    safe_metadata={
+                        "trigger_mode": "manual_recovery",
+                        "recovery_attempt_id": recovery_attempt_id,
+                        "manual_attempt": target_stage.manual_retry_count,
+                        "max_manual_retries": max_manual,
+                        "automatic_retries_used": target_stage.retry_count,
+                        "max_workflow_retries": max_retries,
+                        "reused_input_artifacts": list(target_stage.input_artifact_ids),
+                        "previous_failure": previous_failure,
+                    },
+                    message=(
+                        f"Manual recovery ({target_stage.manual_retry_count}/{max_manual}) "
+                        f"initiated for stage '{stage_id}'"
+                    ),
                 )
-            elif wi.status == WorkItemStatus.BLOCKED:
-                wi.completed_at = None
-                self._transition_work_item(
-                    wi,
-                    run.project_id,
-                    WorkItemStatus.PENDING,
+            else:
+                target_stage.retry_count += 1
+                self._events.emit(
+                    workflow_id=workflow_id,
+                    project_id=run.project_id,
+                    stage_id=stage_id,
+                    event_type=EVENT_STAGE_RETRY_REQUESTED,
                     actor_type=actor_type,
                     actor_id=actor_id,
-                    reason=f"unblocked for stage retry '{stage_id}'",
+                    safe_metadata={
+                        "trigger_mode": "automatic_retry",
+                        "recovery_attempt_id": recovery_attempt_id,
+                        "retry_attempt": target_stage.retry_count,
+                        "max_workflow_retries": max_retries,
+                        "previous_failure": previous_failure,
+                    },
+                    message=f"Retry requested for failed stage '{stage_id}'",
                 )
 
-        # Unblock downstream stages that were blocked due to this failed stage
-        for st in stages:
-            if st.stage_id != stage_id and st.status == StageStatus.BLOCKED:
-                st.completed_at = None
-                self._transition_stage(
-                    st,
-                    run.project_id,
-                    StageStatus.PENDING,
-                    actor_type="orchestrator",
-                    actor_id="workflow_engine",
-                    reason=f"unblocked after stage '{stage_id}' retry",
-                )
-
-        run.failure_reason = None
-        run.completed_at = None
-        run.current_stage_id = stage_id
-        if run.status == WorkflowStatus.FAILED:
-            run = self._transition_run(
-                run,
-                WorkflowStatus.READY,
+            # Reset stage failed -> ready while preserving execution & failure history
+            target_stage.completed_at = None
+            target_stage = self._transition_stage(
+                target_stage,
+                run.project_id,
+                StageStatus.READY,
                 actor_type=actor_type,
                 actor_id=actor_id,
                 reason=retry_reason,
+                event_type=EVENT_STAGE_RETRIED,
             )
-        else:
-            run = self._store.update_workflow_run(run)
-        return run, target_stage
+
+            # Reset FAILED / CANCELLED / BLOCKED work items in target stage cleanly
+            for wi in self._store.get_work_items(workflow_id, stage_id):
+                if wi.status in {WorkItemStatus.FAILED, WorkItemStatus.CANCELLED}:
+                    if not manual_recovery:
+                        wi.retry_count += 1
+                    wi.completed_at = None
+                    self._transition_work_item(
+                        wi,
+                        run.project_id,
+                        WorkItemStatus.READY,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=retry_reason,
+                        event_type=EVENT_WORK_ITEM_READY,
+                    )
+                elif wi.status == WorkItemStatus.BLOCKED:
+                    wi.completed_at = None
+                    self._transition_work_item(
+                        wi,
+                        run.project_id,
+                        WorkItemStatus.PENDING,
+                        actor_type=actor_type,
+                        actor_id=actor_id,
+                        reason=f"unblocked for stage recovery '{stage_id}'",
+                    )
+
+            # Unblock downstream stages that were blocked due to this failed stage
+            for st in stages:
+                if st.stage_id != stage_id and st.status == StageStatus.BLOCKED:
+                    st.completed_at = None
+                    self._transition_stage(
+                        st,
+                        run.project_id,
+                        StageStatus.PENDING,
+                        actor_type="orchestrator",
+                        actor_id="workflow_engine",
+                        reason=f"unblocked after stage '{stage_id}' recovery",
+                    )
+
+            run.failure_reason = None
+            run.completed_at = None
+            run.current_stage_id = stage_id
+            run.metadata = {
+                **dict(run.metadata or {}),
+                "last_recovery_attempt_id": recovery_attempt_id,
+                "last_recovery_mode": "manual_recovery" if manual_recovery else "automatic_retry",
+                **({"last_retry_idempotency_key": clean_key} if clean_key else {}),
+            }
+            if run.status == WorkflowStatus.FAILED:
+                run = self._transition_run(
+                    run,
+                    WorkflowStatus.READY,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    reason=retry_reason,
+                )
+            else:
+                run = self._store.update_workflow_run(run)
+
+            if clean_key is not None:
+                self._processed_retry_keys[(workflow_id, stage_id, clean_key)] = (
+                    target_stage.status.value,
+                    target_stage.retry_count,
+                    target_stage.manual_retry_count,
+                )
+                if len(self._processed_retry_keys) > 256:
+                    first_k = next(iter(self._processed_retry_keys))
+                    self._processed_retry_keys.pop(first_k, None)
+
+            return run, target_stage
 
     def pause_workflow(
         self,

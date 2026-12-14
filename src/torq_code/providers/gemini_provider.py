@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import Any
 
-from torq_code.config import Settings, ThinkingLevel
+from torq_code.config import Settings
 from torq_code.errors import (
     ProviderAuthError,
     ProviderQuotaError,
@@ -49,10 +49,11 @@ class GeminiProvider(BaseProvider):
         self._client: Any = None
         self._model_id = settings.gemini_model
         self._thinking_level = settings.gemini_thinking_level
-        self._runtime_status: Optional[str] = None
-        self._runtime_detail: Optional[str] = None
+        self._runtime_status: str | None = None
+        self._runtime_detail: str | None = None
         self._runtime_checked_at: float = 0.0
         self._runtime_ttl: float = 60.0
+        self._model_runtime_status: dict[str, tuple[str, str | None, float, float]] = {}
 
     def sync_settings(self, settings: Settings) -> None:
         """Synchronize updated settings safely, resetting client only if key changed."""
@@ -65,18 +66,35 @@ class GeminiProvider(BaseProvider):
             self._runtime_status = None
             self._runtime_detail = None
             self._runtime_checked_at = 0.0
+            self._model_runtime_status.clear()
 
-    def _record_runtime_state(self, status: str, detail: Optional[str] = None, ttl: float = 60.0) -> None:
-        self._runtime_status = status
-        self._runtime_detail = detail
-        self._runtime_checked_at = time.monotonic()
-        self._runtime_ttl = ttl
+    def _record_runtime_state(
+        self,
+        status: str,
+        detail: str | None = None,
+        ttl: float = 60.0,
+        *,
+        model_id: str | None = None,
+    ) -> None:
+        target = (model_id or self._model_id).strip()
+        now = time.monotonic()
+        self._model_runtime_status[target] = (status, detail, now, ttl)
+        if model_id is None or target == self._model_id:
+            self._runtime_status = status
+            self._runtime_detail = detail
+            self._runtime_checked_at = now
+            self._runtime_ttl = ttl
 
-    def get_cached_status(self) -> tuple[str, Optional[str]]:
+    def get_cached_status(self, model_id: str | None = None) -> tuple[str, str | None]:
         """Return truthful readiness state without claiming 'Ready' from key presence alone."""
         if not self.is_configured():
             return ("not_configured", "Credentials missing")
-        if self._runtime_status and (time.monotonic() - self._runtime_checked_at < self._runtime_ttl):
+        target = (model_id or "").strip()
+        if target and target in self._model_runtime_status:
+            st, detail, checked_at, ttl = self._model_runtime_status[target]
+            if time.monotonic() - checked_at < ttl:
+                return (st, detail)
+        if not target and self._runtime_status and (time.monotonic() - self._runtime_checked_at < self._runtime_ttl):
             return (self._runtime_status, self._runtime_detail)
         return ("configured", "Configured (not yet verified)")
 
@@ -211,17 +229,20 @@ class GeminiProvider(BaseProvider):
         if getattr(request, "response_format_json", False) and not request.tools:
             config["response_mime_type"] = "application/json"
 
-        # Apply thinking level
-        budget_map = {
-            "LOW": 1024,
-            "MEDIUM": 2048,
-            "HIGH": 4096,
-        }
-        thinking_level = request.thinking_level or self._thinking_level.value
-        if isinstance(thinking_level, str) and thinking_level.upper() in budget_map:
-            config["thinking_config"] = {"thinking_budget": budget_map[thinking_level.upper()]}
-        elif isinstance(thinking_level, int):
-            config["thinking_config"] = {"thinking_budget": thinking_level}
+        # Apply thinking level (skip deep thinking on small-budget smoke/health probes)
+        if request.max_tokens is not None and request.max_tokens <= 256:
+            config["thinking_config"] = {"thinking_budget": 0}
+        else:
+            budget_map = {
+                "LOW": 1024,
+                "MEDIUM": 2048,
+                "HIGH": 4096,
+            }
+            thinking_level = request.thinking_level or self._thinking_level.value
+            if isinstance(thinking_level, str) and thinking_level.upper() in budget_map:
+                config["thinking_config"] = {"thinking_budget": budget_map[thinking_level.upper()]}
+            elif isinstance(thinking_level, int):
+                config["thinking_config"] = {"thinking_budget": thinking_level}
 
         return config
 
@@ -231,7 +252,6 @@ class GeminiProvider(BaseProvider):
         start = time.monotonic()
 
         try:
-            from google import genai
             from google.genai import types
 
             # Build the request components
@@ -286,14 +306,15 @@ class GeminiProvider(BaseProvider):
             )
 
             latency_ms = (time.monotonic() - start) * 1000
-            self._record_runtime_state("reachable", "Reachable and authenticated", ttl=120.0)
+            self._record_runtime_state("reachable", "Reachable and authenticated", ttl=120.0, model_id=target_model)
             return self._normalize_response(response, latency_ms, model_id=target_model)
 
         except ProviderUnavailableError:
             raise
         except Exception as e:
             latency_ms = (time.monotonic() - start) * 1000
-            return self._classify_and_raise(e, latency_ms)
+            target_m = (request.model or "").strip() or self._model_id
+            return self._classify_and_raise(e, latency_ms, model_id=target_m)
 
     def _normalize_response(
         self,
@@ -364,16 +385,50 @@ class GeminiProvider(BaseProvider):
             latency_ms=latency_ms,
         )
 
-    def _classify_and_raise(self, error: Exception, latency_ms: float) -> InferenceResponse:
-        """Classify a Gemini SDK exception into the TORQ error taxonomy."""
-        error_str = str(error).lower()
-        error_type = type(error).__name__
+    def _classify_and_raise(
+        self,
+        error: Exception,
+        latency_ms: float,
+        *,
+        model_id: str | None = None,
+    ) -> InferenceResponse:
+        """Classify a Gemini SDK exception into the structured TORQ error taxonomy without exposing secrets."""
+        import re
 
-        # Check for quota / rate limits first to avoid misclassifying advisory text
-        if "429" in error_str or "quota" in error_str or "rate" in error_str or "resource_exhausted" in error_str or "exhausted" in error_str:
-            # Extract retry-after accurately (prefer explicit retryDelay seconds or XhYmZs duration over bare digits)
+        target_model = (model_id or self._model_id).strip()
+        raw_error_str = str(error)
+        error_str = raw_error_str.lower()
+        error_type = type(error).__name__
+        http_status_raw = getattr(error, "code", None) or getattr(error, "status_code", None)
+        http_status: int | None = int(http_status_raw) if isinstance(http_status_raw, (int, float)) else None
+        if http_status is None:
+            m_code = re.match(r"^\s*(4\d{2}|5\d{2})\b", raw_error_str)
+            if m_code:
+                http_status = int(m_code.group(1))
+
+        # Check explicit asyncio/network timeouts before string matching (TimeoutError str() is empty)
+        if isinstance(error, asyncio.TimeoutError) or any(
+            kw in error_str for kw in ("timeout", "timed out", "deadline_exceeded", "deadline")
+        ):
+            self._record_runtime_state(
+                "temporarily_unavailable", "Request timed out", ttl=30.0, model_id=target_model
+            )
+            raise ProviderTransientError(
+                f"Gemini timeout ({target_model}): {error_type}",
+                provider=self.name,
+                http_status=408,
+            )
+
+        # Check quota / rate limits accurately, capturing quota metric, limit, and retryDelay
+        if (
+            http_status == 429
+            or "429" in error_str
+            or "quota" in error_str
+            or "rate" in error_str
+            or "resource_exhausted" in error_str
+            or "exhausted" in error_str
+        ):
             retry_after: float | None = None
-            import re
             delay_match = re.search(r"retrydelay['\":\s]+(\d+(?:\.\d+)?)s?", error_str)
             hms_match = re.search(r"retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", error_str)
             if delay_match:
@@ -398,82 +453,172 @@ class GeminiProvider(BaseProvider):
                         retry_after = val * (3600.0 if unit.startswith("h") else 60.0 if unit.startswith("m") else 1.0)
                     except Exception:
                         pass
-            if retry_after is None and ("per day" in error_str or "per_day" in error_str or "daily" in error_str):
-                retry_after = 3600.0
-            is_daily_quota = (
-                (retry_after is not None and retry_after > 15.0)
-                or "per day" in error_str
+
+            metric_match = re.search(r"quota exceeded for metric:\s*([^\s,\n]+)", error_str)
+            limit_match = re.search(r"\blimit:\s*(\d+)", error_str)
+            model_match = re.search(r"\bmodel:\s*([^\s,\n]+)", error_str)
+            quota_metric = metric_match.group(1) if metric_match else None
+            quota_limit = int(limit_match.group(1)) if limit_match else None
+            quota_model = model_match.group(1) if model_match else target_model
+
+            is_daily_request = (
+                "per day" in error_str
+                or "per_day" in error_str
                 or "daily" in error_str
-                or "freetier" in error_str
+                or "free_tier_requests" in error_str
+                or (retry_after is not None and retry_after > 120.0)
             )
+            is_daily_token = "tokens per day" in error_str or "tpd" in error_str
+            is_tpm = "tokens per minute" in error_str or "tpm" in error_str or "token_count" in error_str
+            is_rpm = "requests per minute" in error_str or "rpm" in error_str or "per minute" in error_str
+            is_project_scope = "project" in error_str and "model:" not in error_str
+
+            if is_daily_token:
+                quota_scope = "daily_token_quota"
+            elif is_daily_request:
+                quota_scope = "daily_request_quota"
+            elif is_tpm:
+                quota_scope = "tpm_limit"
+            elif is_rpm:
+                quota_scope = "rpm_limit"
+            elif is_project_scope:
+                quota_scope = "project_quota"
+            else:
+                quota_scope = "model_quota" if quota_model else "rate_limit"
+
+            if retry_after is None and (is_daily_request or is_daily_token):
+                retry_after = 3600.0
+            is_daily_quota = is_daily_request or is_daily_token or (
+                retry_after is not None and retry_after > 15.0
+            ) or "freetier" in error_str
+
+            rate_limit_info: dict[str, Any] = {
+                "http_status": 429,
+                "quota_scope": quota_scope,
+                "model": quota_model or target_model,
+            }
+            if quota_metric:
+                rate_limit_info["quota_metric"] = quota_metric
+            if quota_limit is not None:
+                rate_limit_info["quota_limit"] = quota_limit
+            if retry_after is not None:
+                rate_limit_info["retry_after_seconds"] = round(retry_after, 2)
+
             if is_daily_quota:
+                limit_note = f" (limit {quota_limit})" if quota_limit is not None else ""
                 self._record_runtime_state(
                     "quota_exhausted",
-                    "Daily API quota exhausted",
-                    ttl=min(float(retry_after or 300.0), 600.0),
+                    f"{quota_scope}{limit_note} exhausted for {quota_model}",
+                    ttl=min(float(retry_after or 300.0), 900.0),
+                    model_id=quota_model,
                 )
             else:
-                self._record_runtime_state("rate_limited", "Rate limit reached", ttl=float(retry_after or 30.0))
+                self._record_runtime_state(
+                    "rate_limited",
+                    f"{quota_scope} reached for {quota_model}",
+                    ttl=float(retry_after or 30.0),
+                    model_id=quota_model,
+                )
             raise ProviderQuotaError(
-                f"Gemini quota/rate limit: {error_type}",
+                f"Gemini quota/rate limit ({quota_scope}, model={quota_model}): {error_type}",
                 provider=self.name,
                 retry_after_seconds=retry_after,
+                is_retryable=(not is_daily_quota) and (retry_after is None or retry_after <= 30.0),
+                http_status=429,
+                rate_limit=rate_limit_info,
             )
 
-        # Check for authentication / permission errors
-        if "invalid" in error_str and ("api_key" in error_str or "api key" in error_str):
-            self._record_runtime_state("invalid_credentials", "Invalid credentials", ttl=120.0)
+        # Check for authentication / billing / permission errors
+        if (
+            ("invalid" in error_str and ("api_key" in error_str or "api key" in error_str))
+            or http_status == 401
+            or "401" in error_str
+        ):
+            self._record_runtime_state(
+                "invalid_credentials", "Invalid credentials", ttl=120.0, model_id=target_model
+            )
             raise ProviderAuthError(
                 f"Gemini authentication failed: {error_type}",
                 provider=self.name,
+                http_status=http_status or 401,
             )
 
-        if "401" in error_str or "403" in error_str or "permission" in error_str:
-            self._record_runtime_state("invalid_credentials", "Authentication failed", ttl=120.0)
+        if http_status == 403 or "403" in error_str or "permission" in error_str or "billing" in error_str:
+            detail_msg = (
+                "Billing or account restriction"
+                if ("billing" in error_str or "suspended" in error_str)
+                else "Permission denied"
+            )
+            self._record_runtime_state(
+                "invalid_credentials", detail_msg, ttl=120.0, model_id=target_model
+            )
             raise ProviderAuthError(
-                f"Gemini auth error: {error_type}",
+                f"Gemini auth/account restriction ({detail_msg}): {error_type}",
                 provider=self.name,
+                http_status=http_status or 403,
             )
 
-        if "404" in error_str or "not found" in error_str or "is not supported" in error_str:
-            self._record_runtime_state("model_unavailable", "Selected model unavailable", ttl=120.0)
+        if (
+            http_status == 404
+            or "404" in error_str
+            or "not found" in error_str
+            or "is not supported" in error_str
+            or "unknown model" in error_str
+        ):
+            self._record_runtime_state(
+                "model_unavailable", f"Model '{target_model}' unavailable", ttl=120.0, model_id=target_model
+            )
             raise ProviderUnavailableError(
-                f"Gemini model unavailable: {error_type}",
+                f"Gemini model '{target_model}' unavailable: {error_type}",
                 provider=self.name,
+                http_status=404,
             )
 
         if "safety" in error_str or "blocked" in error_str or "harmful" in error_str:
             raise ProviderSafetyRefusalError(
                 f"Gemini safety refusal: {error_type}",
                 provider=self.name,
+                http_status=http_status,
             )
 
-        if any(kw in error_str for kw in ("500", "502", "503", "504", "internal", "unavailable")):
-            self._record_runtime_state("temporarily_unavailable", "Provider temporarily unavailable", ttl=45.0)
+        if (
+            (http_status is not None and http_status >= 500)
+            or any(kw in error_str for kw in ("500", "502", "503", "504", "internal", "unavailable"))
+        ):
+            self._record_runtime_state(
+                "temporarily_unavailable", "Provider temporarily unavailable", ttl=45.0, model_id=target_model
+            )
             raise ProviderTransientError(
                 f"Gemini server error: {error_type}",
                 provider=self.name,
-            )
-
-        if any(kw in error_str for kw in ("timeout", "timed out", "deadline")):
-            self._record_runtime_state("temporarily_unavailable", "Request timed out", ttl=30.0)
-            raise ProviderTransientError(
-                f"Gemini timeout: {error_type}",
-                provider=self.name,
+                http_status=http_status or 503,
             )
 
         if any(kw in error_str for kw in ("connection", "network", "dns", "resolve")):
-            self._record_runtime_state("temporarily_unavailable", "Connection error", ttl=30.0)
+            self._record_runtime_state(
+                "temporarily_unavailable", "Connection error", ttl=30.0, model_id=target_model
+            )
             raise ProviderTransientError(
                 f"Gemini connection error: {error_type}",
                 provider=self.name,
+                http_status=http_status,
             )
 
-        # Catch malformed response issues
-        if any(kw in error_str for kw in ("400", "invalid_argument", "parse", "decode", "json", "invalid response")):
+        # Distinguish invalid 400 API request (non-retryable) vs malformed JSON response (retryable)
+        if http_status == 400 or "400" in error_str or "invalid_argument" in error_str:
             raise ProviderResponseError(
-                f"Gemini rejected request or malformed response: {error_type}",
+                f"Gemini rejected request ({error_type})",
                 provider=self.name,
+                is_retryable=False,
+                http_status=400,
+            )
+
+        if any(kw in error_str for kw in ("parse", "decode", "json", "invalid response")):
+            raise ProviderResponseError(
+                f"Gemini malformed response: {error_type}",
+                provider=self.name,
+                is_retryable=True,
+                http_status=http_status,
             )
 
         # Unknown error — treat as transient for failover eligibility
@@ -483,77 +628,67 @@ class GeminiProvider(BaseProvider):
         raise ProviderTransientError(
             f"Gemini unexpected error: {error_type}",
             provider=self.name,
+            http_status=http_status,
         )
 
-    async def probe_status(self, force: bool = False) -> tuple[str, str]:
+    async def probe_status(
+        self, model_id: str | None = None, force: bool = False
+    ) -> tuple[str, str]:
         """Lightweight cached readiness probe using zero-token model metadata lookup."""
         if not self.is_configured():
             return ("not_configured", "Credentials missing")
+        target = (model_id or self._model_id).strip()
         if not force:
-            cached_state, cached_detail = self.get_cached_status()
+            cached_state, cached_detail = self.get_cached_status(target)
             if cached_state != "configured":
                 return (cached_state, cached_detail or cached_state)
         # Preserve recent quota/rate-limit knowledge unless TTL expired
-        if self._runtime_status in {"quota_exhausted", "rate_limited"} and (
-            time.monotonic() - self._runtime_checked_at < self._runtime_ttl
+        entry = self._model_runtime_status.get(target)
+        if entry and entry[0] in {"quota_exhausted", "rate_limited"} and (
+            time.monotonic() - entry[2] < entry[3]
         ):
-            return (self._runtime_status, self._runtime_detail or self._runtime_status)
+            return (entry[0], entry[1] or entry[0])
         try:
             client = self._get_client()
             model_info = await asyncio.wait_for(
-                client.aio.models.get(model=self._model_id),
+                client.aio.models.get(model=target),
                 timeout=8.0,
             )
             if model_info and getattr(model_info, "name", None):
-                self._record_runtime_state("reachable", "Reachable and authenticated", ttl=60.0)
+                self._record_runtime_state(
+                    "reachable", "Reachable and authenticated", ttl=60.0, model_id=target
+                )
                 return ("reachable", "Reachable and authenticated")
-            self._record_runtime_state("temporarily_unavailable", "Metadata check incomplete", ttl=30.0)
+            self._record_runtime_state(
+                "temporarily_unavailable", "Metadata check incomplete", ttl=30.0, model_id=target
+            )
             return ("temporarily_unavailable", "Metadata check incomplete")
         except Exception as e:
             err_str = str(e).lower()
             if "401" in err_str or "403" in err_str or "api key" in err_str or "permission" in err_str:
-                self._record_runtime_state("invalid_credentials", "Invalid credentials", ttl=120.0)
+                self._record_runtime_state("invalid_credentials", "Invalid credentials", ttl=120.0, model_id=target)
                 return ("invalid_credentials", "Invalid credentials")
-            if "404" in err_str or "not found" in err_str:
-                self._record_runtime_state("model_unavailable", "Model unavailable", ttl=120.0)
+            if "404" in err_str or "not found" in err_str or "is not supported" in err_str:
+                self._record_runtime_state("model_unavailable", "Model unavailable", ttl=120.0, model_id=target)
                 return ("model_unavailable", "Model unavailable")
             if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-                self._record_runtime_state("quota_exhausted", "Quota exhausted", ttl=300.0)
+                self._record_runtime_state("quota_exhausted", "Quota exhausted", ttl=300.0, model_id=target)
                 return ("quota_exhausted", "Quota exhausted")
-            self._record_runtime_state("temporarily_unavailable", f"Unavailable: {type(e).__name__}", ttl=30.0)
+            self._record_runtime_state(
+                "temporarily_unavailable", f"Unavailable: {type(e).__name__}", ttl=30.0, model_id=target
+            )
             return ("temporarily_unavailable", f"Unavailable: {type(e).__name__}")
 
     async def health_check(self) -> ProviderHealth:
-        """Lightweight health check for Gemini."""
+        """Zero-token metadata health check for Gemini (never consumes generate_content quota)."""
         if not self.is_configured():
             return ProviderHealth.UNCONFIGURED
-        try:
-            client = self._get_client()
-            from google.genai import types
-
-            # Minimal bounded request to verify connectivity (never hang 60s+)
-            response = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=self._model_id,
-                    contents=[{"role": "user", "parts": [{"text": "ping"}]}],
-                    config=types.GenerateContentConfig(max_output_tokens=5),
-                ),
-                timeout=10.0,
-            )
-            if response.candidates:
-                self._record_runtime_state("reachable", "Reachable and authenticated", ttl=60.0)
-                return ProviderHealth.HEALTHY
+        state, _ = await self.probe_status(self._model_id, force=True)
+        if state == "reachable":
+            return ProviderHealth.HEALTHY
+        if state in {"quota_exhausted", "rate_limited"}:
             return ProviderHealth.DEGRADED
-        except Exception as e:
-            err_str = str(e).lower()
-            if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-                self._record_runtime_state("quota_exhausted", "Quota exhausted", ttl=300.0)
-            elif "401" in err_str or "403" in err_str or "api key" in err_str:
-                self._record_runtime_state("invalid_credentials", "Invalid credentials", ttl=120.0)
-            elif "404" in err_str or "not found" in err_str:
-                self._record_runtime_state("model_unavailable", "Model unavailable", ttl=120.0)
-            logger.debug("Gemini health check failed: %s", e)
-            return ProviderHealth.UNAVAILABLE
+        return ProviderHealth.UNAVAILABLE
 
     async def aclose(self) -> None:
         """Close cached Gemini async/sync client resources cleanly on shutdown."""

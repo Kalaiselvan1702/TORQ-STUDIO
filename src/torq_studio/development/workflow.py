@@ -310,6 +310,7 @@ def register_developer_agent(
     emitter: StudioEventEmitter | None = None,
     model_preferences: ModelPreference | None = None,
     execution_budget: ExecutionBudget | None = None,
+    command_policy: CommandPolicy | None = None,
     enabled: bool = True,
 ) -> AgentRegistry:
     """Explicitly register the Phase 5 ``DeveloperAgent`` into an ``AgentRegistry``."""
@@ -334,6 +335,7 @@ def register_developer_agent(
         enabled=enabled,
         model_preferences=model_preferences,
         execution_budget=execution_budget,
+        command_policy=command_policy,
     )
     target.register_agent(
         DeveloperAgent(
@@ -341,6 +343,7 @@ def register_developer_agent(
             resolved_settings,
             definition=defn,
             emitter=resolved_emitter,
+            command_policy=command_policy,
         )
     )
     return target
@@ -353,7 +356,7 @@ def compose_development_factory(
     tool_registry: ToolRegistry | None = None,
     command_policy: CommandPolicy | None = None,
     sandbox_runner_factory: Any | None = None,
-    max_correction_cycles: int = 2,
+    max_correction_cycles: int | None = None,
     include_phase4_specialists: bool = True,
     enabled: bool = True,
 ) -> FactoryOrchestrator:
@@ -391,6 +394,7 @@ def compose_development_factory(
         executor=executor,
         registry=registry,
         emitter=emitter,
+        command_policy=command_policy,
         enabled=enabled,
     )
 

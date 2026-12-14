@@ -75,7 +75,7 @@ class ConcurrencyPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
-    max_concurrent_agents: int = Field(default=2, ge=1, le=8)
+    max_concurrent_agents: int = Field(default=4, ge=1, le=8)
     max_concurrent_developers: int = Field(default=2, ge=1, le=HARD_MAX_CONCURRENT_DEVELOPERS)
     max_concurrent_per_workflow: int = Field(default=2, ge=1, le=4)
     max_concurrent_per_project: int = Field(default=2, ge=1, le=4)
@@ -88,7 +88,7 @@ class ConcurrencyPolicy(BaseModel):
     lease_ttl_seconds: float = Field(default=120.0, ge=2.0, le=3600.0)
     heartbeat_interval_seconds: float = Field(default=15.0, ge=0.05, le=600.0)
     task_start_timeout_seconds: float = Field(default=30.0, ge=0.5, le=600.0)
-    task_completion_timeout_seconds: float = Field(default=600.0, ge=1.0, le=7200.0)
+    task_completion_timeout_seconds: float = Field(default=1200.0, ge=1.0, le=7200.0)
     max_parallel_batches: int = Field(default=20, ge=1, le=100)
     allow_sequential_fallback: bool = True
     require_file_ownership: bool = True

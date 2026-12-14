@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from torq_code.config import ProviderName, Settings
@@ -19,13 +21,13 @@ from torq_code.errors import (
     ProviderAuthError,
     ProviderError,
     ProviderQuotaError,
+    ProviderResponseError,
     ProviderTransientError,
     ProviderUnavailableError,
     CloudConsentError,
-    TorqError,
 )
-from torq_code.gateway import InferenceRequest, InferenceResponse, ProviderHealth
-from torq_code.gateway.circuit_breaker import CircuitBreaker, CircuitState
+from torq_code.gateway import InferenceRequest, InferenceResponse
+from torq_code.gateway.circuit_breaker import CircuitBreaker
 from torq_code.gateway.error_classifier import ErrorAction, classify_error
 from torq_code.providers import BaseProvider
 from torq_code.providers.gemini_provider import GeminiProvider
@@ -66,6 +68,31 @@ class ModelGateway:
 
         # Event log for provider switches
         self._switch_events: list[dict[str, str]] = []
+        # Last observed real provider rate-limit / quota telemetry (never synthetic)
+        self._provider_quota: dict[str, dict[str, Any]] = {}
+        # Active per-(provider, model) quota cooldown deadlines (monotonic timestamps)
+        self._model_cooldowns: dict[tuple[str, str], float] = {}
+
+    def _is_model_in_cooldown(self, provider: str, model: str | None) -> float | None:
+        """Return remaining cooldown seconds if (provider, model) is rate-limit cooled down."""
+        if not model:
+            return None
+        key = (provider, model)
+        deadline = self._model_cooldowns.get(key)
+        if deadline is None:
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            self._model_cooldowns.pop(key, None)
+            return None
+        return rem
+
+    def _record_model_cooldown(self, provider: str, model: str | None, retry_after_seconds: float | None) -> None:
+        """Record a bounded monotonic cooldown when a provider reports a long Retry-After (>65s)."""
+        if not model or retry_after_seconds is None or retry_after_seconds <= 65.0:
+            return
+        capped = min(float(retry_after_seconds), 3600.0)
+        self._model_cooldowns[(provider, model)] = time.monotonic() + capped
 
     def get_provider(self, provider: ProviderName | str) -> BaseProvider | None:
         """Return initialized adapter for ``provider``, or ``None`` if invalid/missing."""
@@ -123,6 +150,21 @@ class ModelGateway:
                 raise CloudConsentError(
                     f"Cloud code context sharing not enabled (ALLOW_CLOUD_CODE_CONTEXT=false) for {name.value}."
                 )
+        provider_obj = self._providers.get(name)
+        is_paid_call = (
+            getattr(request, "requires_paid_provider", False) is True
+            or getattr(provider_obj, "is_paid", False) is True
+        )
+        if is_paid_call and self._is_cloud_provider(name):
+            paid_consent = (
+                request.allow_paid_providers
+                if request is not None and getattr(request, "allow_paid_providers", None) is not None
+                else getattr(self._settings, "allow_paid_providers", False)
+            )
+            if not paid_consent:
+                raise CloudConsentError(
+                    f"Paid provider execution blocked (ALLOW_PAID_PROVIDERS=false) for {name.value}."
+                )
 
     def _get_ordered_providers(self, request: InferenceRequest | None = None) -> list[ProviderName]:
         """Get providers in order, respecting per-request order and concurrency-isolated stickiness."""
@@ -140,15 +182,19 @@ class ModelGateway:
         else:
             order = list(self._settings.model_provider_order)
 
-        # Sticky provider scoped to run_id when supplied, else legacy instance stickiness
+        # Sticky provider scoped to run_id when supplied, else legacy instance stickiness.
+        # Never promote local Ollama fallback ahead of cloud fallbacks when caller
+        # explicitly requests a primary cloud provider or explicit cloud cascade order.
         sticky = (
             self._run_sticky.get(request.run_id)
             if request is not None and request.run_id
             else self._sticky_provider
         )
+        explicit_pref = getattr(request, "provider", None) if request is not None else None
         if sticky and sticky in order:
-            order.remove(sticky)
-            order.insert(0, sticky)
+            if not (sticky == ProviderName.OLLAMA and explicit_pref and explicit_pref != sticky.value):
+                order.remove(sticky)
+                order.insert(0, sticky)
 
         return order
 
@@ -208,8 +254,14 @@ class ModelGateway:
             breaker = self._circuit_breakers[provider_name]
 
             # Check configuration for specific model or default provider model
-            if provider_name == ProviderName.GROQ and request.model and request.model in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"):
-                if not provider.is_configured_for_model(request.model):
+            if provider_name == ProviderName.GROQ and request.model:
+                req_m_lower = request.model.lower()
+                is_groq_specific = (
+                    provider.is_configured_for_model(request.model)
+                    if ("/" in request.model or "qwen3.8" in req_m_lower or "gpt-oss" in req_m_lower)
+                    else None
+                )
+                if is_groq_specific is False:
                     logger.debug("Skipping %s for model %s: not configured", provider_name.value, request.model)
                     err = ProviderUnavailableError(
                         f"Groq credentials for model '{request.model}' not configured",
@@ -220,13 +272,15 @@ class ModelGateway:
                         primary_error = err
                     provider_failures.append(f"{provider_name.value}: credentials missing")
                     # Only fail hard when Groq (or specifically Groq Qwen3.8) was explicitly requested
-                    req_m_lower = request.model.lower()
                     is_groq_qwen = "qwen3.8" in req_m_lower or req_m_lower.startswith("qwen/")
                     if request.provider == "groq" or (provider_name == primary_provider and is_groq_qwen):
                         raise ProviderAuthError(
                             f"GROQ_QWEN_API_KEY is not configured for model '{request.model}'. Please configure it in .env",
                             provider=provider_name.value,
                         )
+                    continue
+                if is_groq_specific is None and not provider.is_configured():
+                    logger.debug("Skipping %s: not configured", provider_name.value)
                     continue
             elif not provider.is_configured():
                 logger.debug("Skipping %s: not configured", provider_name.value)
@@ -244,6 +298,26 @@ class ModelGateway:
                     if provider_name == primary_provider and primary_error is None:
                         primary_error = err
                     provider_failures.append(f"{provider_name.value}: circuit open")
+                    skip_entry = {
+                        "attempt_id": f"att-{uuid.uuid4().hex[:10]}",
+                        "attempt_order": len(provider_attempts) + 1,
+                        "provider": provider_name.value,
+                        "model": request.model or provider.model_id,
+                        "status": "skipped",
+                        "duration_ms": 0.0,
+                        "error_category": "skip",
+                        "error_type": "CircuitBreakerOpen",
+                        "http_status": None,
+                        "rate_limit": None,
+                    }
+                    provider_attempts.append(skip_entry)
+                    _emit_telemetry({
+                        "event": "provider_attempt_skipped",
+                        "provider": provider_name.value,
+                        "model": skip_entry["model"],
+                        "reason": "circuit_breaker_open",
+                        "attempts": list(provider_attempts),
+                    })
                     continue
             elif not breaker.is_available:
                 logger.debug("Skipping %s: circuit breaker open", provider_name.value)
@@ -254,6 +328,8 @@ class ModelGateway:
                 self._check_cloud_consent(provider_name, request)
             except CloudConsentError as consent_err:
                 logger.debug("Skipping %s: cloud consent not given", provider_name.value)
+                if getattr(request, "strict_provider", False):
+                    raise
                 if provider_name == primary_provider and primary_error is None:
                     primary_error = consent_err
                 provider_failures.append(f"{provider_name.value}: cloud disabled")
@@ -263,17 +339,18 @@ class ModelGateway:
             req_model = request.model
             if req_model:
                 if provider_name == ProviderName.GROQ:
-                    if req_model not in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"):
+                    req_m_lower = req_model.lower()
+                    if not ("/" in req_model or "qwen3.8" in req_m_lower or "gpt-oss" in req_m_lower):
                         req_model = (
                             self._settings.groq_model
                             if provider.is_configured_for_model(self._settings.groq_model)
                             else self._settings.groq_qwen_model
                         )
                 elif provider_name == ProviderName.GEMINI:
-                    if not req_model.startswith("gemini"):
+                    if not req_model.lower().startswith("gemini"):
                         req_model = self._settings.gemini_model
                 elif provider_name == ProviderName.OLLAMA:
-                    if req_model != self._settings.ollama_model and not req_model.startswith("qwen2.5"):
+                    if req_model != self._settings.ollama_model and not req_model.lower().startswith("qwen2.5"):
                         req_model = self._settings.ollama_model
             elif provider_name == ProviderName.GROQ:
                 req_model = (
@@ -281,11 +358,83 @@ class ModelGateway:
                     if provider.is_configured_for_model(self._settings.groq_model)
                     else self._settings.groq_qwen_model
                 )
+            elif provider_name == ProviderName.GEMINI:
+                req_model = self._settings.gemini_model
+            elif provider_name == ProviderName.OLLAMA:
+                req_model = self._settings.ollama_model
 
-            # Determine provider-specific timeout if not explicitly pinned
-            req_timeout = getattr(request, "timeout_seconds", None)
-            if req_timeout is None and hasattr(self._settings, "get_provider_timeout"):
-                req_timeout = self._settings.get_provider_timeout(provider_name.value)
+            # Respect active long quota cooldowns: switch to non-cooled Gemini fallback or skip cooled provider cleanly
+            cooldown_rem = self._is_model_in_cooldown(provider_name.value, req_model)
+            if cooldown_rem is not None:
+                if (
+                    provider_name == ProviderName.GEMINI
+                    and not getattr(request, "strict_provider", False)
+                ):
+                    alt_gem = str(
+                        getattr(self._settings, "gemini_fallback_model", "gemini-3.1-flash-lite") or ""
+                    ).strip()
+                    if alt_gem and alt_gem != req_model and self._is_model_in_cooldown("gemini", alt_gem) is None:
+                        provider_attempts.append({
+                            "attempt_id": f"att-{uuid.uuid4().hex[:10]}",
+                            "attempt_order": len(provider_attempts) + 1,
+                            "provider": "gemini",
+                            "model": req_model,
+                            "status": "skipped",
+                            "duration_ms": 0.0,
+                            "error_category": "failover",
+                            "error_type": "QuotaCooldownActive",
+                            "http_status": 429,
+                            "rate_limit": {"retry_after_seconds": round(cooldown_rem, 1)},
+                        })
+                        req_model = alt_gem
+                        cooldown_rem = None
+                if cooldown_rem is not None:
+                    cooldown_err = ProviderQuotaError(
+                        f"Provider '{provider_name.value}' ({req_model}) in quota cooldown for {cooldown_rem:.0f}s",
+                        provider=provider_name.value,
+                        retry_after_seconds=cooldown_rem,
+                        is_retryable=False,
+                        http_status=429,
+                    )
+                    last_error = cooldown_err
+                    if provider_name == primary_provider and primary_error is None:
+                        primary_error = cooldown_err
+                    provider_failures.append(f"{provider_name.value}/{req_model}: quota cooldown")
+                    skip_entry = {
+                        "attempt_id": f"att-{uuid.uuid4().hex[:10]}",
+                        "attempt_order": len(provider_attempts) + 1,
+                        "provider": provider_name.value,
+                        "model": req_model,
+                        "status": "skipped",
+                        "duration_ms": 0.0,
+                        "error_category": "failover",
+                        "error_type": "QuotaCooldownActive",
+                        "http_status": 429,
+                        "rate_limit": {"retry_after_seconds": round(cooldown_rem, 1)},
+                    }
+                    provider_attempts.append(skip_entry)
+                    _emit_telemetry({
+                        "event": "provider_attempt_skipped",
+                        "provider": provider_name.value,
+                        "model": req_model,
+                        "reason": "quota_cooldown",
+                        "attempts": list(provider_attempts),
+                    })
+                    continue
+
+            # Determine provider-specific timeout (map first, then explicit pin, then settings)
+            provider_timeouts = getattr(request, "provider_timeouts", None)
+            req_timeout: float | None
+            if isinstance(provider_timeouts, dict) and provider_name.value in provider_timeouts:
+                req_timeout = float(provider_timeouts[provider_name.value])
+            else:
+                pinned_timeout = getattr(request, "timeout_seconds", None)
+                if pinned_timeout is not None:
+                    req_timeout = float(pinned_timeout)
+                elif hasattr(self._settings, "get_provider_timeout"):
+                    req_timeout = float(self._settings.get_provider_timeout(provider_name.value))
+                else:
+                    req_timeout = None
 
             effective_request = request.model_copy(
                 update={
@@ -296,16 +445,82 @@ class ModelGateway:
             )
             if hook is not None:
                 effective_request.telemetry_hook = hook
+            cancel_evt = getattr(request, "cancel_event", None)
+            if cancel_evt is not None:
+                effective_request.cancel_event = cancel_evt
 
-            # Attempt the request with bounded retry
+            # Attempt the request with bounded retry (and intra-provider verified alternate model fallback)
             try:
-                response, attempts_for_provider = await self._attempt_with_retry(
-                    provider,
-                    breaker,
-                    effective_request,
-                    attempt_offset=len(provider_attempts),
-                    telemetry_hook=hook,
-                )
+                try:
+                    response, attempts_for_provider = await self._attempt_with_retry(
+                        provider,
+                        breaker,
+                        effective_request,
+                        attempt_offset=len(provider_attempts),
+                        prior_attempts=provider_attempts,
+                        telemetry_hook=hook,
+                    )
+                except ProviderError as first_err:
+                    alt_model: str | None = None
+                    if provider_name == ProviderName.GROQ and (
+                        getattr(first_err, "http_status", None) == 413
+                        or (
+                            isinstance(first_err, ProviderResponseError)
+                            and getattr(first_err, "http_status", None) == 400
+                            and "schema mismatch" in str(first_err).lower()
+                        )
+                    ):
+                        candidate = str(getattr(self._settings, "groq_fallback_model", "openai/gpt-oss-20b") or "").strip()
+                        if (
+                            candidate
+                            and candidate != req_model
+                            and provider.is_configured_for_model(candidate)
+                            and self._is_model_in_cooldown("groq", candidate) is None
+                        ):
+                            alt_model = candidate
+                    elif provider_name == ProviderName.GEMINI and isinstance(
+                        first_err, (ProviderTransientError, ProviderUnavailableError, ProviderQuotaError)
+                    ):
+                        err_scope = (getattr(first_err, "rate_limit", None) or {}).get("quota_scope")
+                        if err_scope != "project_quota":
+                            candidate = str(
+                                getattr(self._settings, "gemini_fallback_model", "gemini-3.1-flash-lite") or ""
+                            ).strip()
+                            if (
+                                candidate
+                                and candidate != req_model
+                                and self._is_model_in_cooldown("gemini", candidate) is None
+                            ):
+                                alt_model = candidate
+
+                    if not alt_model or getattr(request, "strict_provider", False):
+                        raise
+
+                    attempts_from_first = getattr(first_err, "_provider_attempts", None)
+                    if isinstance(attempts_from_first, list):
+                        provider_attempts.extend(attempts_from_first)
+
+                    logger.info(
+                        "Provider %s model '%s' failed (%s) — trying alternate model '%s'",
+                        provider_name.value,
+                        req_model,
+                        type(first_err).__name__,
+                        alt_model,
+                    )
+                    provider_failures.append(f"{provider_name.value}/{req_model}: {first_err}")
+                    alt_request = effective_request.model_copy(update={"model": alt_model})
+                    if hook is not None:
+                        alt_request.telemetry_hook = hook
+                    if cancel_evt is not None:
+                        alt_request.cancel_event = cancel_evt
+                    response, attempts_for_provider = await self._attempt_with_retry(
+                        provider,
+                        breaker,
+                        alt_request,
+                        attempt_offset=len(provider_attempts),
+                        prior_attempts=provider_attempts,
+                        telemetry_hook=hook,
+                    )
                 provider_attempts.extend(attempts_for_provider)
 
                 # Success — establish stickiness and record requested vs actual model identity
@@ -370,6 +585,7 @@ class ModelGateway:
 
                 if classified.action == ErrorAction.SURFACE:
                     # Safety refusals and non-failover application/policy errors must NEVER fail over
+                    setattr(e, "_provider_attempts", provider_attempts)
                     raise
 
                 # Do not trip long circuit-breaker lockouts on per-minute rate limits
@@ -413,6 +629,8 @@ class ModelGateway:
             )
             setattr(exhausted, "_provider_attempts", provider_attempts)
             raise exhausted
+        if isinstance(primary_error, CloudConsentError):
+            raise primary_error
         no_prov = ProviderUnavailableError(
             "No configured providers available. Run 'torq doctor' to check setup.",
             provider="gateway",
@@ -427,15 +645,22 @@ class ModelGateway:
         request: InferenceRequest,
         *,
         attempt_offset: int = 0,
+        prior_attempts: Sequence[dict[str, Any]] | None = None,
         telemetry_hook: Any | None = None,
     ) -> tuple[InferenceResponse, list[dict[str, Any]]]:
         """Attempt a request with bounded retry on retryable errors."""
-        max_cap = int(getattr(self._settings, "max_model_retry_attempts", 3) or 3)
+        raw_cap = getattr(self._settings, "max_model_retry_attempts", 3)
+        max_cap = int(3 if raw_cap is None else raw_cap)
         last_error: Exception | None = None
         attempts: list[dict[str, Any]] = []
 
         attempt = 0
+        cancel_evt = getattr(request, "cancel_event", None)
         while True:
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise asyncio.CancelledError(
+                    f"Inference request cancelled prior to attempt on {provider.name}"
+                )
             attempt_id = f"att-{uuid.uuid4().hex[:10]}"
             attempt_order = attempt_offset + len(attempts) + 1
             if callable(telemetry_hook):
@@ -476,6 +701,15 @@ class ModelGateway:
                     "http_status": (response.rate_limit or {}).get("http_status", 200),
                     "rate_limit": response.rate_limit,
                 })
+                if isinstance(response.rate_limit, dict) and response.rate_limit:
+                    self._provider_quota[provider.name] = {
+                        "provider": provider.name,
+                        "model": response.model or request.model or provider.model_id,
+                        "status": "ok",
+                        "http_status": response.rate_limit.get("http_status", 200),
+                        "rate_limit": dict(response.rate_limit),
+                        "updated_at": time.time(),
+                    }
                 if callable(telemetry_hook):
                     try:
                         telemetry_hook({
@@ -485,7 +719,7 @@ class ModelGateway:
                             "provider": provider.name,
                             "model": response.model or request.model or provider.model_id,
                             "rate_limit": response.rate_limit,
-                            "attempts": list(attempts),
+                            "attempts": [*(prior_attempts or []), *attempts],
                         })
                     except Exception:
                         pass
@@ -505,6 +739,21 @@ class ModelGateway:
                     "http_status": getattr(e, "http_status", None),
                     "rate_limit": getattr(e, "rate_limit", None),
                 })
+                err_rl = getattr(e, "rate_limit", None)
+                err_status = getattr(e, "http_status", None)
+                if (isinstance(err_rl, dict) and err_rl) or err_status in (413, 429):
+                    failed_model = request.model or provider.model_id
+                    retry_sec_err = getattr(e, "retry_after_seconds", None)
+                    self._record_model_cooldown(provider.name, failed_model, retry_sec_err)
+                    self._provider_quota[provider.name] = {
+                        "provider": provider.name,
+                        "model": failed_model,
+                        "status": classified.action.value,
+                        "http_status": err_status,
+                        "rate_limit": dict(err_rl) if isinstance(err_rl, dict) else {},
+                        "retry_after_seconds": retry_sec_err,
+                        "updated_at": time.time(),
+                    }
                 if callable(telemetry_hook):
                     try:
                         telemetry_hook({
@@ -517,10 +766,14 @@ class ModelGateway:
                             "error_type": type(e).__name__,
                             "http_status": getattr(e, "http_status", None),
                             "rate_limit": getattr(e, "rate_limit", None),
-                            "attempts": list(attempts),
+                            "attempts": [*(prior_attempts or []), *attempts],
                         })
                     except Exception:
                         pass
+
+                if getattr(e, "http_status", None) == 408:
+                    # Do not repeat full multi-minute hangs on the same timed-out model
+                    allowed_retries = 0
 
                 if classified.action == ErrorAction.RETRY and attempt < allowed_retries:
                     # Bounded retry with backoff or explicit retry-after header
@@ -532,8 +785,11 @@ class ModelGateway:
                     if isinstance(e, ProviderQuotaError):
                         wait = min(max(float(retry_after or 2.0) + 0.5, 1.5), 66.0)
                         allowed_retries = min(allowed_retries, 2)
+                    elif retry_after and retry_after > 0:
+                        wait = retry_after
                     else:
-                        wait = retry_after if retry_after and retry_after > 0 else min(2 ** attempt, 5)
+                        base_wait = min(2 ** attempt, 5)
+                        wait = base_wait + random.uniform(0.0, min(0.35, base_wait * 0.25))  # noqa: S311
                     logger.info(
                         "Retrying %s (attempt %d/%d) after %.1fs: %s",
                         provider.name,
@@ -542,7 +798,20 @@ class ModelGateway:
                         wait,
                         classified.reason,
                     )
-                    await asyncio.sleep(wait)
+                    if cancel_evt is not None:
+                        if cancel_evt.is_set():
+                            raise asyncio.CancelledError(
+                                f"Inference cancelled during backoff for {provider.name}"
+                            )
+                        try:
+                            await asyncio.wait_for(cancel_evt.wait(), timeout=wait)
+                            raise asyncio.CancelledError(
+                                f"Inference cancelled during backoff for {provider.name}"
+                            )
+                        except TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(wait)
                     last_error = e
                     attempt += 1
                     continue
@@ -584,6 +853,16 @@ class ModelGateway:
 
         return results
 
+    def get_provider_quota_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return shallow-copied snapshot of real observed rate-limit headers per provider."""
+        return {
+            k: {
+                **v,
+                "rate_limit": dict(v.get("rate_limit", {}) or {}),
+            }
+            for k, v in self._provider_quota.items()
+        }
+
     def get_status(self) -> dict[str, Any]:
         """Safe status for display."""
         return {
@@ -592,6 +871,7 @@ class ModelGateway:
             "cloud_inference_enabled": self._settings.allow_cloud_inference,
             "cloud_code_context_enabled": self._settings.allow_cloud_code_context,
             "switch_events": self._switch_events,
+            "provider_quota": self.get_provider_quota_snapshot(),
             "circuit_breakers": {
                 name.value: breaker.get_status()
                 for name, breaker in self._circuit_breakers.items()
@@ -612,6 +892,8 @@ class ModelGateway:
         self._sticky_provider = None
         self._run_sticky.clear()
         self._switch_events.clear()
+        self._model_cooldowns.clear()
+        self._provider_quota.clear()
         for breaker in self._circuit_breakers.values():
             breaker.reset()
 

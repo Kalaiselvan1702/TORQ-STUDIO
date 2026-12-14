@@ -48,11 +48,13 @@ class Settings(BaseSettings):
     # ── Gemini Provider ────────────────────────────────────────────
     gemini_api_key: Optional[str] = Field(default=None, repr=False)
     gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_model: str = "gemini-3.1-flash-lite"
     gemini_thinking_level: ThinkingLevel = ThinkingLevel.MEDIUM
 
     # ── Groq Provider ──────────────────────────────────────────────
     groq_api_key: Optional[str] = Field(default=None, repr=False)
     groq_model: str = "openai/gpt-oss-120b"
+    groq_fallback_model: str = "openai/gpt-oss-20b"
     groq_qwen_api_key: Optional[str] = Field(default=None, repr=False)
     groq_qwen_model: str = "qwen/qwen3.8-27b"
     enable_live_groq_qwen_tests: bool = Field(default=False)
@@ -60,6 +62,7 @@ class Settings(BaseSettings):
     # ── Ollama Provider ────────────────────────────────────────────
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:7b"
+    ollama_num_ctx: int = Field(default=16384, ge=4096, le=65536)
 
     # ── Provider Routing ───────────────────────────────────────────
     model_provider_order: list[ProviderName] | str = Field(
@@ -70,8 +73,8 @@ class Settings(BaseSettings):
     allow_cloud_code_context: bool = False
 
     # ── Agent Limits & Provider Timeouts ───────────────────────────
-    max_agent_iterations: int = Field(default=10, ge=1, le=100)
-    max_repair_attempts: int = Field(default=3, ge=0, le=20)
+    max_agent_iterations: int = Field(default=30, ge=1, le=100)
+    max_repair_attempts: int = Field(default=2, ge=0, le=20)
     model_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)
     groq_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)
     gemini_request_timeout_seconds: int = Field(default=180, ge=5, le=1800)

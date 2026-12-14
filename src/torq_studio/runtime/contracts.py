@@ -316,6 +316,7 @@ class AgentExecutionResult(BaseModel):
     rate_limit: dict[str, Any] | None = None
     failover_history: list[dict[str, Any]] = Field(default_factory=list)
     timing_breakdown: dict[str, float] = Field(default_factory=dict)
+    budget_summary: dict[str, int] = Field(default_factory=dict)
 
 
 __all__ = [

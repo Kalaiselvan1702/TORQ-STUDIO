@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import copy
+from typing import Any
+
 from torq_studio.agents.definitions import build_readonly_permission_profile
 from torq_studio.agents.developer.prompts import (
     DEVELOPER_PROMPT_VERSION,
     DEVELOPER_SYSTEM_INSTRUCTIONS,
 )
+from torq_studio.development.command_policy import CommandPolicy
 from torq_studio.development.contracts import (
     DEVELOPER_AGENT_ID,
     DeveloperChangeProposal,
@@ -30,11 +34,11 @@ DEVELOPER_MODEL_READ_TOOLS: tuple[str, ...] = (
 def default_developer_budget() -> ExecutionBudget:
     """Bounded runtime budget enforced on DeveloperAgent."""
     return ExecutionBudget(
-        max_iterations=25,
-        max_tool_calls=60,
+        max_iterations=30,
+        max_tool_calls=40,
         max_wall_clock_seconds=900.0,
         request_timeout_seconds=180.0,
-        max_schema_repair_attempts=1,
+        max_schema_repair_attempts=2,
         max_context_chars=96_000,
         max_output_tokens=16384,
     )
@@ -50,11 +54,32 @@ def default_developer_model_preferences() -> ModelPreference:
     )
 
 
+def build_developer_output_schema(
+    command_policy: CommandPolicy | None = None,
+) -> dict[str, Any]:
+    """Return DeveloperChangeProposal JSON Schema synchronized with CommandPolicy limits."""
+    policy = command_policy or CommandPolicy()
+    schema = copy.deepcopy(DeveloperChangeProposal.model_json_schema())
+    defs = schema.get("$defs")
+    if isinstance(defs, dict):
+        cmd_def = defs.get("StructuredCommandRequest")
+        if isinstance(cmd_def, dict):
+            props = cmd_def.get("properties")
+            if isinstance(props, dict) and isinstance(props.get("timeout_seconds"), dict):
+                props["timeout_seconds"]["maximum"] = int(policy.max_timeout_seconds)
+                props["timeout_seconds"]["description"] = (
+                    f"Command timeout in seconds (1-{int(policy.max_timeout_seconds)}s per "
+                    "CommandPolicy). Split long runs into bounded commands."
+                )
+    return schema
+
+
 def build_developer_agent_definition(
     *,
     enabled: bool = True,
     model_preferences: ModelPreference | None = None,
     execution_budget: ExecutionBudget | None = None,
+    command_policy: CommandPolicy | None = None,
 ) -> AgentDefinition:
     """Construct the validated ``AgentDefinition`` for ``developer_agent``."""
     return AgentDefinition(
@@ -68,7 +93,7 @@ def build_developer_agent_definition(
         version=DEVELOPER_PROMPT_VERSION,
         system_instructions=DEVELOPER_SYSTEM_INSTRUCTIONS,
         input_schema=DeveloperTaskInput.model_json_schema(),
-        output_schema=DeveloperChangeProposal.model_json_schema(),
+        output_schema=build_developer_output_schema(command_policy),
         permission_profile=build_readonly_permission_profile(
             "developer_agent_proposal_only",
             allowed_tools=DEVELOPER_MODEL_READ_TOOLS,
@@ -82,6 +107,7 @@ def build_developer_agent_definition(
 __all__ = [
     "DEVELOPER_MODEL_READ_TOOLS",
     "build_developer_agent_definition",
+    "build_developer_output_schema",
     "default_developer_budget",
     "default_developer_model_preferences",
 ]

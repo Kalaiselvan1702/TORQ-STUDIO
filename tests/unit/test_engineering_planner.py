@@ -440,6 +440,12 @@ async def test_engineering_planner_valid_plan_honest_not_ready_and_invalid_compo
                 kind=ResponseKind.FINAL,
                 text=json.dumps(bad_plan),
             ),
+            InferenceResponse(
+                provider="ollama",
+                model="qwen2.5-coder:7b",
+                kind=ResponseKind.FINAL,
+                text=json.dumps(bad_plan),
+            ),
         ]
     )
     bad = await planner.execute(

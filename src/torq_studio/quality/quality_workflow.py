@@ -1252,7 +1252,7 @@ def compose_full_sdlc_factory(
     tool_registry: ToolRegistry | None = None,
     command_policy: CommandPolicy | None = None,
     sandbox_runner_factory: Any | None = None,
-    max_correction_cycles: int = 2,
+    max_correction_cycles: int | None = None,
     max_review_cycles: int = 2,
     max_qa_remediation_cycles: int = 2,
     allow_studio_repo_root: bool = False,
@@ -1273,6 +1273,11 @@ def compose_full_sdlc_factory(
     from torq_studio.persistence.factory_store import FactoryStore
 
     resolved_settings = settings or StudioSettings()
+    resolved_correction_cycles = (
+        max_correction_cycles
+        if max_correction_cycles is not None
+        else resolved_settings.max_developer_correction_cycles
+    )
     resolved_tools = tool_registry or create_default_registry()
     resolved_gateway = gateway or ModelGateway(resolved_settings)
     emitter = StudioEventEmitter()
@@ -1298,7 +1303,7 @@ def compose_full_sdlc_factory(
         event_bus=event_bus,
         command_policy=command_policy,
         sandbox_runner_factory=sandbox_runner_factory,
-        max_correction_cycles=max_correction_cycles,
+        max_correction_cycles=resolved_correction_cycles,
     )
     concurrency_controller = ConcurrencyController(
         settings=resolved_settings,
@@ -1339,7 +1344,7 @@ def compose_full_sdlc_factory(
         approval_manager=approvals,
         event_bus=event_bus,
         allow_studio_repo_root=allow_studio_repo_root,
-        max_correction_cycles=max_correction_cycles,
+        max_correction_cycles=resolved_correction_cycles,
         max_review_cycles=max_review_cycles,
         max_qa_remediation_cycles=max_qa_remediation_cycles,
     )

@@ -50,10 +50,15 @@ from torq_studio.orchestration.events import (
     EVENT_PARALLEL_WORKER_COMPLETED,
     EVENT_PARALLEL_WORKER_FAILED,
     EVENT_PARALLEL_WORKER_STARTED,
+    EVENT_SEQUENTIAL_WORKER_CANCELLED,
+    EVENT_SEQUENTIAL_WORKER_COMPLETED,
+    EVENT_SEQUENTIAL_WORKER_FAILED,
+    EVENT_SEQUENTIAL_WORKER_STARTED,
     WorkflowEventBus,
 )
 from torq_studio.orchestration.models import (
     Project,
+    StageStatus,
     WorkflowRun,
     WorkflowStage,
     WorkItem,
@@ -81,6 +86,7 @@ class ParallelStageOutcome:
     attention_artifact_id: str | None = None
     attention_artifact_version: int | None = None
     failure_reason: str | None = None
+    execution_mode: str = "sequential"
     metrics: ConcurrencyMetrics = field(default_factory=ConcurrencyMetrics)
     fallback_reasons: list[str] = field(default_factory=list)
 
@@ -137,10 +143,15 @@ class ConcurrencyController:
         conflicts = self.store.list_conflict_reports(workflow_id) if workflow_id else []
         queued: list[str] = []
         if workflow_id:
+            st_by_id = {st.stage_id: st for st in self.store.get_stages(workflow_id)}
             queued = [
                 wi.work_item_id
                 for wi in self.store.get_work_items(workflow_id)
-                if wi.status in {WorkItemStatus.PENDING, WorkItemStatus.READY}
+                if wi.status == WorkItemStatus.READY
+                and (
+                    wi.stage_id not in st_by_id
+                    or st_by_id[wi.stage_id].status in {StageStatus.READY, StageStatus.RUNNING}
+                )
             ]
         return ConcurrencySnapshot(
             policy=self.policy,
@@ -193,6 +204,11 @@ class ConcurrencyController:
 
         try:
             wave_idx = 0
+            stage_attempt = (
+                int(getattr(stage, "retry_count", 0) or 0)
+                + int(getattr(stage, "manual_retry_count", 0) or 0)
+                + 1
+            )
             completed_worktrees_to_clean: list[ManagedWorktree] = []
 
             while wave_idx < self.policy.max_parallel_batches:
@@ -242,6 +258,19 @@ class ConcurrencyController:
                     )
 
                 fallback_notes.extend(wave.fallback_reasons)
+                use_worktree_isolation = (
+                    wave.parallel_mode
+                    and self.policy.require_isolated_worktree
+                    and baseline.is_git_repo
+                    and baseline.is_clean
+                    and baseline.baseline_commit is not None
+                )
+                wave_meta = {
+                    "parallel_mode": wave.parallel_mode,
+                    "execution_mode": "parallel" if use_worktree_isolation else "sequential",
+                    "stage_attempt": stage_attempt,
+                    "deferred_item_ids": list(wave.deferred_item_ids),
+                }
                 batch_id = f"batch-{wave_idx}-{uuid.uuid4().hex[:8]}"
                 self.store.save_parallel_batch(
                     batch_id=batch_id,
@@ -258,7 +287,7 @@ class ConcurrencyController:
                     ),
                     started_at=utc_now(),
                     completed_at=None,
-                    metadata={"parallel_mode": wave.parallel_mode},
+                    metadata=wave_meta,
                 )
                 self.events.emit(
                     workflow_id=run.workflow_id,
@@ -270,20 +299,15 @@ class ConcurrencyController:
                     safe_metadata={
                         "batch_id": batch_id,
                         "wave_index": wave_idx,
+                        "stage_attempt": stage_attempt,
                         "parallel_mode": wave.parallel_mode,
+                        "execution_mode": wave_meta["execution_mode"],
                         "work_item_ids": [w.work_item_id for w in wave.items],
                         "fallback_reasons": wave.fallback_reasons,
                     },
                 )
 
                 # Initialize isolated mirror + integration tree on first parallel wave
-                use_worktree_isolation = (
-                    wave.parallel_mode
-                    and self.policy.require_isolated_worktree
-                    and baseline.is_git_repo
-                    and baseline.is_clean
-                    and baseline.baseline_commit is not None
-                )
                 if use_worktree_isolation:
                     wt_t0 = time.monotonic()
                     if mirror_path is None:
@@ -440,6 +464,19 @@ class ConcurrencyController:
         ) -> tuple[
             WorkItem, TaskChangesetBundle | None, DeveloperTaskOutcome | None, LeaseStatus
         ]:
+            # Idempotency check: never re-dispatch a work item already marked SUCCEEDED
+            latest_items = {
+                w.work_item_id: w
+                for w in self.store.get_work_items(run.workflow_id, stage.stage_id)
+            }
+            cur_item = latest_items.get(item.work_item_id)
+            if cur_item is not None and cur_item.status == WorkItemStatus.SUCCEEDED:
+                raise ConcurrencyError(
+                    f"Duplicate dispatch blocked: work item '{item.work_item_id}' is already SUCCEEDED.",
+                    workflow_id=run.workflow_id,
+                    safe_detail="duplicate_completed_work_item",
+                )
+
             exec_id = f"exec-{uuid.uuid4().hex[:12]}"
             worker_id = f"worker-{item.work_item_id}-{uuid.uuid4().hex[:6]}"
             is_dev = item.assigned_agent_id == DEVELOPER_AGENT_ID
@@ -454,6 +491,7 @@ class ConcurrencyController:
             )
 
             final_lease_status = LeaseStatus.RELEASED
+            was_cancelled_or_failed: str | None = None
             t_task = time.monotonic()
             try:
                 async with self.resources.reserve_execution_slot(
@@ -491,12 +529,14 @@ class ConcurrencyController:
                         )
                         self.worktrees.verify_worktree_identity(worktree)
 
+                    exec_mode = "parallel" if parallel_mode else "sequential"
                     hb = WorkerHeartbeatRunner(
                         lease=lease,
                         lease_manager=self.leases,
                         event_bus=self.events,
                         interval_seconds=self.policy.heartbeat_interval_seconds,
                         stage_id=stage.stage_id,
+                        execution_mode=exec_mode,
                     )
                     hb.start()
                     self.events.emit(
@@ -504,12 +544,17 @@ class ConcurrencyController:
                         project_id=project.project_id,
                         stage_id=stage.stage_id,
                         work_item_id=item.work_item_id,
-                        event_type=EVENT_PARALLEL_WORKER_STARTED,
+                        event_type=(
+                            EVENT_PARALLEL_WORKER_STARTED
+                            if parallel_mode
+                            else EVENT_SEQUENTIAL_WORKER_STARTED
+                        ),
                         actor_type="worker",
                         actor_id=worker_id,
                         safe_metadata={
                             "batch_id": batch_id,
                             "execution_id": exec_id,
+                            "execution_mode": exec_mode,
                             "lease_id": lease.lease_id,
                             "worktree_id": worktree.worktree_id if worktree else None,
                         },
@@ -560,10 +605,18 @@ class ConcurrencyController:
                             project_id=project.project_id,
                             stage_id=stage.stage_id,
                             work_item_id=item.work_item_id,
-                            event_type=EVENT_PARALLEL_WORKER_COMPLETED,
+                            event_type=(
+                                EVENT_PARALLEL_WORKER_COMPLETED
+                                if parallel_mode
+                                else EVENT_SEQUENTIAL_WORKER_COMPLETED
+                            ),
                             actor_type="worker",
                             actor_id=worker_id,
-                            safe_metadata={"execution_id": exec_id, "duration_ms": elapsed_ms},
+                            safe_metadata={
+                                "execution_id": exec_id,
+                                "execution_mode": exec_mode,
+                                "duration_ms": elapsed_ms,
+                            },
                         )
                         task_id_str = str(item.input_payload.get("task_id", item.work_item_id))
                         plan_ver = int(item.input_payload.get("engineering_plan_version", 1))
@@ -588,11 +641,16 @@ class ConcurrencyController:
                         project_id=project.project_id,
                         stage_id=stage.stage_id,
                         work_item_id=item.work_item_id,
-                        event_type=EVENT_PARALLEL_WORKER_FAILED,
+                        event_type=(
+                            EVENT_PARALLEL_WORKER_FAILED
+                            if parallel_mode
+                            else EVENT_SEQUENTIAL_WORKER_FAILED
+                        ),
                         actor_type="worker",
                         actor_id=worker_id,
                         safe_metadata={
                             "execution_id": exec_id,
+                            "execution_mode": exec_mode,
                             "status": dev_outcome.report.status.value,
                         },
                     )
@@ -601,6 +659,7 @@ class ConcurrencyController:
                     return item, None, dev_outcome, LeaseStatus.RELEASED
             except asyncio.CancelledError:
                 final_lease_status = LeaseStatus.REVOKED
+                was_cancelled_or_failed = "cancelled"
                 if worktree is not None:
                     self.worktrees.mark_preserved_for_recovery(worktree)
                 self.events.emit(
@@ -608,11 +667,18 @@ class ConcurrencyController:
                     project_id=project.project_id,
                     stage_id=stage.stage_id,
                     work_item_id=item.work_item_id,
-                    event_type=EVENT_PARALLEL_WORKER_CANCELLED,
+                    event_type=(
+                        EVENT_PARALLEL_WORKER_CANCELLED
+                        if parallel_mode
+                        else EVENT_SEQUENTIAL_WORKER_CANCELLED
+                    ),
                     actor_type="worker",
                     actor_id=worker_id,
-                    safe_metadata={"execution_id": exec_id},
+                    safe_metadata={"execution_id": exec_id, "execution_mode": exec_mode},
                 )
+                raise
+            except Exception:
+                was_cancelled_or_failed = "failed"
                 raise
             finally:
                 if hb is not None:
@@ -620,6 +686,28 @@ class ConcurrencyController:
                 if claim is not None:
                     self.ownership.release_claim(claim, stage_id=stage.stage_id)
                 self.leases.release_lease(lease, final_status=final_lease_status)
+                if was_cancelled_or_failed is not None:
+                    existing_ex = next(
+                        (
+                            row
+                            for row in self.store.get_agent_executions(run.workflow_id)
+                            if row.get("execution_id") == exec_id
+                        ),
+                        None,
+                    )
+                    if existing_ex is not None and existing_ex.get("status") == "running":
+                        self.store.record_agent_execution(
+                            execution_id=exec_id,
+                            workflow_id=run.workflow_id,
+                            stage_id=stage.stage_id,
+                            work_item_id=item.work_item_id,
+                            agent_id=item.assigned_agent_id,
+                            status=was_cancelled_or_failed,
+                            started_at=lease.acquired_at,
+                            completed_at=utc_now(),
+                            error_category=was_cancelled_or_failed,
+                            output_preview=f"Worker {was_cancelled_or_failed} before agent completion.",
+                        )
 
         raw_results = await pool.run_batch(
             [functools.partial(_run_one, wi) for wi in items],
@@ -629,6 +717,8 @@ class ConcurrencyController:
             self.metrics.maximum_active_tasks_observed,
             pool.peak_observed,
         )
+
+        mode_label = "parallel" if parallel_mode else "sequential"
 
         # Inspect worker outcomes in deterministic order
         cancelled_any = False
@@ -647,7 +737,13 @@ class ConcurrencyController:
                 wi.status = WorkItemStatus.FAILED
                 self.store.save_work_item(wi)
                 if first_failure is None:
-                    first_failure = str(res)
+                    if isinstance(res, TimeoutError):
+                        first_failure = (
+                            f"Worker timed out after {self.policy.task_completion_timeout_seconds:g}s "
+                            f"during {mode_label} execution of '{wi.title}'."
+                        )
+                    else:
+                        first_failure = str(res) or f"{type(res).__name__} during {mode_label} execution."
                 continue
 
             item_done, bundle, dev_out, _ = res
@@ -669,6 +765,7 @@ class ConcurrencyController:
                         attention_artifact_version=(
                             dev_out.report_artifact.version if dev_out.report_artifact else None
                         ),
+                        execution_mode=mode_label,
                         metrics=self._finalize_metrics(),
                     )
             elif bundle is not None:
@@ -701,11 +798,30 @@ class ConcurrencyController:
             return ParallelStageOutcome(
                 succeeded=False,
                 cancelled=True,
-                failure_reason="Parallel execution cancelled.",
+                failure_reason=(
+                    "Parallel execution cancelled."
+                    if parallel_mode
+                    else "Sequential execution cancelled."
+                ),
+                execution_mode=mode_label,
                 metrics=self._finalize_metrics(),
             )
 
         if attention_outcome is not None:
+            self.store.save_parallel_batch(
+                batch_id=batch_id,
+                workflow_id=run.workflow_id,
+                project_id=project.project_id,
+                stage_id=stage.stage_id,
+                wave_index=wave_index,
+                work_item_ids=[wi.work_item_id for wi in items],
+                dispatch_order=[wi.work_item_id for wi in items],
+                status=BatchStatus.BLOCKED.value,
+                peak_concurrency=pool.peak_observed,
+                fallback_reason=attention_outcome.attention_reason,
+                started_at=utc_now(),
+                completed_at=utc_now(),
+            )
             return attention_outcome
 
         if first_failure is not None:
@@ -729,6 +845,7 @@ class ConcurrencyController:
             return ParallelStageOutcome(
                 succeeded=False,
                 failure_reason=first_failure,
+                execution_mode=mode_label,
                 metrics=self._finalize_metrics(),
             )
 
@@ -791,6 +908,7 @@ class ConcurrencyController:
                     ),
                     attention_reason=int_outcome.error_message,
                     failure_reason=int_outcome.error_message,
+                    execution_mode=mode_label,
                     metrics=self._finalize_metrics(),
                 )
 
@@ -818,7 +936,11 @@ class ConcurrencyController:
             started_at=utc_now(),
             completed_at=utc_now(),
         )
-        return ParallelStageOutcome(succeeded=True, metrics=self._finalize_metrics())
+        return ParallelStageOutcome(
+            succeeded=True,
+            execution_mode=mode_label,
+            metrics=self._finalize_metrics(),
+        )
 
 
 __all__ = ["ConcurrencyController", "ParallelStageOutcome"]

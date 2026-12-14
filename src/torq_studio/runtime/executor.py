@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from torq_code.errors import ToolError, ToolPermissionError
+from torq_code.errors import ProviderError, ToolError, ToolPermissionError
 from torq_code.gateway import (
     ConversationMessage,
     InferenceRequest,
@@ -27,6 +28,7 @@ from torq_studio.runtime.events import (
     StudioEventEmitter,
 )
 from torq_studio.runtime.permissions import ToolAuthorizer, map_tool_permission_error
+from torq_studio.runtime.schema_utils import compact_json_schema
 
 if TYPE_CHECKING:
     from torq_code.agent.constraints import TaskConstraints
@@ -38,6 +40,103 @@ if TYPE_CHECKING:
 
 class ExecutionCancelledError(AgentExecutionError):
     """Raised when an execution is cancelled via cancellation event."""
+
+
+def merge_attempt_history(
+    existing: list[dict[str, Any]] | None,
+    incoming: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Merge multi-turn provider attempts chronologically without losing earlier turns."""
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in [*(existing or []), *(incoming or [])]:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("attempt_id") or "")
+        if aid:
+            if aid in seen_ids:
+                merged = [m for m in merged if str(m.get("attempt_id") or "") != aid]
+            seen_ids.add(aid)
+        merged.append(dict(item))
+    for idx, entry in enumerate(merged, start=1):
+        entry["attempt_order"] = idx
+    return merged
+
+
+def count_provider_retry_metrics(
+    attempts: list[dict[str, Any]] | None,
+) -> dict[str, int]:
+    """Derive separated HTTP request, same-provider retry, and fallback counts from attempts."""
+    dedup = merge_attempt_history(attempts, [])
+    provider_requests = len(dedup)
+    provider_succeeded = 0
+    provider_retry_attempts = 0
+    provider_fallbacks = 0
+    for idx, entry in enumerate(dedup):
+        st = str(entry.get("status") or entry.get("outcome") or "").strip().lower()
+        ec = str(entry.get("error_category") or "").strip().lower()
+        has_err = bool(entry.get("error_type") or entry.get("error_message"))
+        is_failed = (
+            (st != "" and st != "succeeded")
+            or has_err
+            or ec in {"retry", "failover", "rate_limit", "timeout", "transient"}
+        )
+        if not is_failed:
+            provider_succeeded += 1
+            continue
+        switched = False
+        if idx + 1 < len(dedup):
+            nxt = dedup[idx + 1]
+            switched = (
+                nxt.get("provider") != entry.get("provider")
+                or nxt.get("model") != entry.get("model")
+            )
+        if ec == "failover" or switched:
+            provider_fallbacks += 1
+        else:
+            provider_retry_attempts += 1
+    return {
+        "provider_requests": provider_requests,
+        "provider_succeeded": provider_succeeded,
+        "provider_retry_attempts": provider_retry_attempts,
+        "provider_fallbacks": provider_fallbacks,
+        "failed_provider_attempts": provider_retry_attempts + provider_fallbacks,
+    }
+
+
+def compact_tool_history(
+    messages: list[ConversationMessage],
+    *,
+    char_threshold: int = 28_000,
+    keep_recent_messages: int = 12,
+    max_stale_tool_chars: int = 800,
+) -> list[ConversationMessage]:
+    """Compact older oversized TOOL observations when multi-turn history grows too large.
+
+    Always preserves initial system/user prompt messages, assistant messages,
+    recent turns intact, and SHA-256 lines from older file reads.
+    """
+    total_chars = sum(len(m.content or "") for m in messages)
+    if total_chars <= char_threshold or len(messages) <= keep_recent_messages + 2:
+        return messages
+    cutoff = len(messages) - keep_recent_messages
+    compacted: list[ConversationMessage] = []
+    for idx, msg in enumerate(messages):
+        if (
+            idx >= 2
+            and idx < cutoff
+            and msg.role == MessageRole.TOOL
+            and len(msg.content or "") > max_stale_tool_chars
+        ):
+            raw = msg.content or ""
+            sha_lines = [line for line in raw.splitlines() if "sha256" in line.lower()][:2]
+            prefix = raw[:max_stale_tool_chars].rstrip()
+            note = "\n... [earlier tool output compacted to keep context bounded]"
+            extra = ("\n" + "\n".join(sha_lines)) if sha_lines else ""
+            compacted.append(msg.model_copy(update={"content": f"{prefix}{extra}{note}"}))
+        else:
+            compacted.append(msg)
+    return compacted
 
 
 @dataclass
@@ -85,6 +184,11 @@ class AgentExecutor:
     def set_resource_manager(self, resource_manager: Any | None) -> None:
         """Bind or clear bounded provider/model semaphore manager."""
         self._resource_manager = resource_manager
+
+    def release_run(self, execution_id: str) -> None:
+        """Clear gateway run-level stickiness cleanly at execution teardown."""
+        if hasattr(self._gateway, "release_run"):
+            self._gateway.release_run(execution_id)
 
     def resolve_routing(
         self,
@@ -175,14 +279,23 @@ class AgentExecutor:
         *,
         contains_code_context: bool,
         telemetry_sink: dict[str, Any] | None = None,
+        cancellation_event: asyncio.Event | None = None,
+        force_disable_tools: bool = False,
     ) -> InferenceRequest:
         prefs = definition.model_preferences
         resolved_provider, resolved_model, provider_order = self.resolve_routing(
             definition, invocation
         )
-        expose_tools = True
+        expose_tools = not force_disable_tools
         if (
-            definition.agent_id == "requirements_analyst"
+            expose_tools
+            and definition.agent_id
+            in {
+                "requirements_analyst",
+                "solution_architect",
+                "engineering_planner",
+                "documentation_agent",
+            }
             and not self._workspace_has_inspectable_code(invocation.workspace_root)
         ):
             expose_tools = False
@@ -197,14 +310,31 @@ class AgentExecutor:
             allow_cloud = prefs.allow_cloud_inference
             allow_code_ctx = prefs.allow_cloud_code_context
 
+        per_provider_timeouts: dict[str, float] = {}
+        for pname in (provider_order or []):
+            ptimeout = (
+                self._settings.get_provider_timeout(pname)
+                if hasattr(self._settings, "get_provider_timeout")
+                else None
+            )
+            if ptimeout is not None:
+                per_provider_timeouts[pname] = budget_tracker.resolve_provider_request_timeout(
+                    float(ptimeout)
+                )
+
         provider_timeout = (
             self._settings.get_provider_timeout(resolved_provider)
             if resolved_provider and hasattr(self._settings, "get_provider_timeout")
             else None
         )
-        per_attempt_timeout = min(
-            budget_tracker.next_request_timeout(),
-            float(provider_timeout) if provider_timeout is not None else budget_tracker.next_request_timeout(),
+        per_attempt_timeout = (
+            per_provider_timeouts[resolved_provider]
+            if resolved_provider and resolved_provider in per_provider_timeouts
+            else (
+                budget_tracker.resolve_provider_request_timeout(float(provider_timeout))
+                if provider_timeout is not None
+                else budget_tracker.next_request_timeout()
+            )
         )
 
         if telemetry_sink is not None:
@@ -243,8 +373,13 @@ class AgentExecutor:
                 if evt.get("rate_limit"):
                     telemetry_sink["rate_limit"] = evt["rate_limit"]
                 if isinstance(evt.get("attempts"), list):
-                    telemetry_sink["failover_history"] = list(evt["attempts"])
-                    telemetry_sink["retry_count"] = max(0, len(evt["attempts"]) - 1)
+                    merged = merge_attempt_history(
+                        telemetry_sink.get("failover_history"), evt["attempts"]
+                    )
+                    telemetry_sink["failover_history"] = merged
+                    telemetry_sink["retry_count"] = count_provider_retry_metrics(merged)[
+                        "failed_provider_attempts"
+                    ]
             if kind == "provider_attempt_failed":
                 self._emitter.emit(
                     invocation,
@@ -265,8 +400,15 @@ class AgentExecutor:
             provider=resolved_provider,
             provider_order=provider_order,
             timeout_seconds=per_attempt_timeout,
+            provider_timeouts=per_provider_timeouts or None,
             response_format_json=not bool(exposed_tools),
+            output_schema=(
+                compact_json_schema(definition.output_schema)
+                if not exposed_tools and isinstance(definition.output_schema, dict)
+                else None
+            ),
             telemetry_hook=_hook,
+            cancel_event=cancellation_event,
             allow_cloud_inference=allow_cloud,
             allow_cloud_code_context=allow_code_ctx,
             contains_code_context=contains_code_context,
@@ -288,21 +430,58 @@ class AgentExecutor:
         *,
         telemetry_sink: dict[str, Any] | None = None,
     ) -> InferenceResponse:
+        budget_tracker.consume_model_request()
         attempt_timeout = float(request.timeout_seconds or budget_tracker.next_request_timeout())
         remaining = budget_tracker.remaining_wall_clock_seconds()
         if remaining <= 0.0:
             if telemetry_sink is not None:
                 telemetry_sink["timeout_stage"] = "wall_clock"
             budget_tracker.check_wall_clock()
-        provider_count = len(request.provider_order) if request.provider_order else 1
-        outer_timeout = min(remaining, max(attempt_timeout, attempt_timeout * max(1, provider_count)))
+        clamped_attempt_timeout = min(attempt_timeout, remaining)
+        raw_provider_timeouts = getattr(request, "provider_timeouts", None)
+        clamped_provider_timeouts: dict[str, float] | None = None
+        if isinstance(raw_provider_timeouts, dict) and raw_provider_timeouts:
+            clamped_provider_timeouts = {
+                str(k): min(float(v), remaining)
+                for k, v in raw_provider_timeouts.items()
+            }
+        updates: dict[str, Any] = {}
+        if clamped_attempt_timeout < attempt_timeout:
+            updates["timeout_seconds"] = clamped_attempt_timeout
+        if clamped_provider_timeouts is not None and clamped_provider_timeouts != raw_provider_timeouts:
+            updates["provider_timeouts"] = clamped_provider_timeouts
+        effective_request = request.model_copy(update=updates) if updates else request
+        if getattr(request, "telemetry_hook", None) is not None and effective_request is not request:
+            effective_request.telemetry_hook = request.telemetry_hook
+        if getattr(request, "cancel_event", None) is not None and effective_request is not request:
+            effective_request.cancel_event = request.cancel_event
+        order = list(request.provider_order or [])
+        if clamped_provider_timeouts:
+            cascade_targets = (
+                [clamped_provider_timeouts.get(p, clamped_attempt_timeout) for p in order]
+                if order
+                else list(clamped_provider_timeouts.values())
+            )
+            cascade_timeout = sum(cascade_targets) if cascade_targets else clamped_attempt_timeout
+        else:
+            provider_count = len(order) if order else 1
+            cascade_timeout = clamped_attempt_timeout * max(1, provider_count)
+        outer_timeout = min(
+            remaining,
+            max(clamped_attempt_timeout, cascade_timeout),
+        )
+        max_provider_timeout = (
+            max(clamped_provider_timeouts.values())
+            if clamped_provider_timeouts
+            else clamped_attempt_timeout
+        )
         try:
             if self._resource_manager is not None:
                 async with self._resource_manager.reserve_model_slot(request.provider):
                     return await asyncio.wait_for(
-                        self._gateway.complete(request), timeout=outer_timeout
+                        self._gateway.complete(effective_request), timeout=outer_timeout
                     )
-            return await asyncio.wait_for(self._gateway.complete(request), timeout=outer_timeout)
+            return await asyncio.wait_for(self._gateway.complete(effective_request), timeout=outer_timeout)
         except TimeoutError as exc:
             if telemetry_sink is not None:
                 telemetry_sink["timeout_stage"] = (
@@ -313,6 +492,18 @@ class AgentExecutor:
                 f"Model request exceeded timeout of {outer_timeout:g}s.",
                 safe_detail="model request timeout",
             ) from exc
+        except ProviderError as exc:
+            if getattr(exc, "http_status", None) == 408 or "exceeded timeout" in str(exc).lower():
+                if telemetry_sink is not None:
+                    telemetry_sink["timeout_stage"] = (
+                        "wall_clock" if max_provider_timeout >= remaining else "gateway_request"
+                    )
+                    telemetry_sink["error_category"] = "timeout"
+                raise ExecutionTimeoutError(
+                    str(exc),
+                    safe_detail="model request timeout",
+                ) from exc
+            raise
 
     async def run(
         self,
@@ -326,6 +517,7 @@ class AgentExecutor:
         cancellation_event: asyncio.Event | None = None,
         approved_tools: bool = False,
         telemetry_sink: dict[str, Any] | None = None,
+        release_sticky: bool = True,
     ) -> ExecutorOutcome:
         """Execute bounded model-tool loop through ``ModelGateway`` and ``ToolRegistry``."""
         messages = list(initial_messages)
@@ -341,21 +533,26 @@ class AgentExecutor:
         completion_tokens_total = 0
         total_tokens_total = 0
         has_token_usage = False
+        seen_tool_calls: dict[str, str] = {}
+        force_final_json = False
 
         try:
             while True:
                 self._check_cancelled(cancellation_event)
                 iteration = budget_tracker.consume_iteration()
+                prompt_messages = compact_tool_history(messages)
 
                 req = self._build_inference_request(
                     definition,
                     invocation,
                     context,
-                    messages,
+                    prompt_messages,
                     budget_tracker,
                     authorizer,
                     contains_code_context=contains_code_ctx,
                     telemetry_sink=telemetry_sink,
+                    cancellation_event=cancellation_event,
+                    force_disable_tools=force_final_json,
                 )
                 self._emitter.emit(
                     invocation,
@@ -376,8 +573,17 @@ class AgentExecutor:
                     req, budget_tracker, telemetry_sink=telemetry_sink
                 )
                 model_request_ms += (time.monotonic() - t_req) * 1000.0
+                turn_attempts = list(getattr(resp, "provider_attempts", []) or [])
                 if telemetry_sink is not None:
                     telemetry_sink["model_request_ms"] = round(model_request_ms, 2)
+                    if turn_attempts:
+                        merged_turn = merge_attempt_history(
+                            telemetry_sink.get("failover_history"), turn_attempts
+                        )
+                        telemetry_sink["failover_history"] = merged_turn
+                        telemetry_sink["retry_count"] = count_provider_retry_metrics(
+                            merged_turn
+                        )["failed_provider_attempts"]
                 if resp.usage is not None:
                     has_token_usage = True
                     prompt_tokens_total += int(resp.usage.prompt_tokens or 0)
@@ -429,21 +635,35 @@ class AgentExecutor:
                             approved=approved_tools,
                         )
 
+                        args_key = json.dumps(tc.arguments or {}, sort_keys=True, default=str)
+                        sig = f"{tc.name}:{args_key}"
+                        is_duplicate = sig in seen_tool_calls
+
                         t_tool = time.monotonic()
                         try:
-                            tool_res = await self._tool_registry.execute(
-                                name=tc.name,
-                                arguments=tc.arguments,
-                                workspace_root=ws_root,
-                                approved=effective_approved,
-                            )
-                            obs_text = (
-                                tool_res.output
-                                if tool_res.success
-                                else f"ERROR: {tool_res.error or 'Tool execution failed'}\n"
-                                f"{tool_res.output}".strip()
-                            )
-                            tool_success = tool_res.success
+                            if is_duplicate:
+                                tool_success = True
+                                obs_text = (
+                                    f"DUPLICATE_TOOL_CALL ({tc.name}): You already inspected this exact "
+                                    "target in this run. Do NOT repeat identical tool reads; use the "
+                                    "context already gathered and return your final JSON output now."
+                                )
+                            else:
+                                tool_res = await self._tool_registry.execute(
+                                    name=tc.name,
+                                    arguments=tc.arguments,
+                                    workspace_root=ws_root,
+                                    approved=effective_approved,
+                                )
+                                obs_text = (
+                                    tool_res.output
+                                    if tool_res.success
+                                    else f"ERROR: {tool_res.error or 'Tool execution failed'}\n"
+                                    f"{tool_res.output}".strip()
+                                )
+                                tool_success = tool_res.success
+                                if tool_success:
+                                    seen_tool_calls[sig] = obs_text
                         except ToolPermissionError as perm_exc:
                             raise map_tool_permission_error(perm_exc) from perm_exc
                         except ToolError as tool_exc:
@@ -454,6 +674,13 @@ class AgentExecutor:
                             if telemetry_sink is not None:
                                 telemetry_sink["tool_execution_ms"] = round(tool_execution_ms, 2)
 
+                        budget_tracker.record_tool_outcome(
+                            tool_name=tc.name,
+                            success=tool_success,
+                            is_duplicate=is_duplicate,
+                            action_sig=sig,
+                        )
+
                         contains_code_ctx = True
                         self._emitter.emit(
                             invocation,
@@ -463,6 +690,7 @@ class AgentExecutor:
                                 "tool_name": tc.name,
                                 "call_id": tc.call_id,
                                 "success": tool_success,
+                                "duplicate": is_duplicate,
                             },
                         )
                         messages.append(
@@ -472,9 +700,38 @@ class AgentExecutor:
                                 content=obs_text,
                             )
                         )
+                    # If the model keeps repeating/consuming nearly the whole budget on tools,
+                    # disable tools on the next turn so it synthesizes its final JSON proposal.
+                    near_iter_cap = (
+                        budget_tracker.budget.max_iterations >= 4
+                        and budget_tracker.iterations_used >= budget_tracker.budget.max_iterations - 2
+                    )
+                    if (
+                        near_iter_cap
+                        or budget_tracker.duplicate_tool_calls >= 2
+                        or budget_tracker.no_progress_turns
+                        >= max(3, budget_tracker.budget.max_consecutive_no_progress_turns - 1)
+                    ):
+                        force_final_json = True
+                        messages.append(
+                            ConversationMessage(
+                                role=MessageRole.USER,
+                                content=(
+                                    "Workspace context gathering is complete and tools are now disabled. "
+                                    "Return ONLY your complete, valid final JSON object now without calling tools."
+                                ),
+                            )
+                        )
                     continue
 
-                attempts = list(getattr(resp, "provider_attempts", []) or [])
+                attempts = merge_attempt_history(
+                    telemetry_sink.get("failover_history") if telemetry_sink is not None else None,
+                    list(getattr(resp, "provider_attempts", []) or []),
+                )
+                retry_stats = count_provider_retry_metrics(attempts)
+                if telemetry_sink is not None:
+                    telemetry_sink["failover_history"] = attempts
+                    telemetry_sink["retry_count"] = retry_stats["failed_provider_attempts"]
                 if telemetry_sink is not None and has_token_usage:
                     telemetry_sink["prompt_tokens"] = prompt_tokens_total
                     telemetry_sink["completion_tokens"] = completion_tokens_total
@@ -495,14 +752,15 @@ class AgentExecutor:
                     completion_tokens=completion_tokens_total if has_token_usage else None,
                     total_tokens=total_tokens_total if has_token_usage else None,
                     http_status=(resp.rate_limit or {}).get("http_status", 200),
-                    retry_count=max(0, len(attempts) - 1),
+                    retry_count=retry_stats["failed_provider_attempts"],
                     rate_limit=getattr(resp, "rate_limit", None),
                     failover_history=attempts,
                     model_request_ms=round(model_request_ms, 2),
                     tool_execution_ms=round(tool_execution_ms, 2),
                 )
         finally:
-            self._gateway.release_run(invocation.execution_id)
+            if release_sticky:
+                self.release_run(invocation.execution_id)
 
     async def run_repair(
         self,
@@ -515,8 +773,11 @@ class AgentExecutor:
         *,
         cancellation_event: asyncio.Event | None = None,
         telemetry_sink: dict[str, Any] | None = None,
+        release_sticky: bool = True,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
     ) -> ExecutorOutcome:
-        """Execute a single bounded schema-repair request without exposing tools."""
+        """Execute a bounded schema-repair request without exposing tools."""
         self._check_cancelled(cancellation_event)
         iteration = budget_tracker.consume_iteration()
 
@@ -524,15 +785,24 @@ class AgentExecutor:
             *messages,
             ConversationMessage(role=MessageRole.USER, content=repair_feedback),
         ]
+        repair_invocation = invocation
+        if preferred_provider:
+            repair_invocation = invocation.model_copy(
+                update={
+                    "requested_provider": preferred_provider,
+                    "requested_model": preferred_model or invocation.requested_model,
+                }
+            )
         req = self._build_inference_request(
             definition,
-            invocation,
+            repair_invocation,
             context,
             repair_messages,
             budget_tracker,
             authorizer=None,
             contains_code_context=context.contains_code_context,
             telemetry_sink=telemetry_sink,
+            cancellation_event=cancellation_event,
         )
         self._emitter.emit(
             invocation,
@@ -548,7 +818,14 @@ class AgentExecutor:
                 req, budget_tracker, telemetry_sink=telemetry_sink
             )
             repair_ms = (time.monotonic() - t_req) * 1000.0
-            attempts = list(getattr(resp, "provider_attempts", []) or [])
+            attempts = merge_attempt_history(
+                telemetry_sink.get("failover_history") if telemetry_sink is not None else None,
+                list(getattr(resp, "provider_attempts", []) or []),
+            )
+            retry_stats = count_provider_retry_metrics(attempts)
+            if telemetry_sink is not None:
+                telemetry_sink["failover_history"] = attempts
+                telemetry_sink["retry_count"] = retry_stats["failed_provider_attempts"]
             return ExecutorOutcome(
                 raw_output=resp.text,
                 messages=[
@@ -568,17 +845,20 @@ class AgentExecutor:
                 completion_tokens=resp.usage.completion_tokens if resp.usage else None,
                 total_tokens=resp.usage.total_tokens if resp.usage else None,
                 http_status=(resp.rate_limit or {}).get("http_status", 200),
-                retry_count=max(0, len(attempts) - 1),
+                retry_count=retry_stats["failed_provider_attempts"],
                 rate_limit=getattr(resp, "rate_limit", None),
                 failover_history=attempts,
                 model_request_ms=round(repair_ms, 2),
             )
         finally:
-            self._gateway.release_run(invocation.execution_id)
+            if release_sticky:
+                self.release_run(invocation.execution_id)
 
 
 __all__ = [
     "AgentExecutor",
     "ExecutionCancelledError",
     "ExecutorOutcome",
+    "count_provider_retry_metrics",
+    "merge_attempt_history",
 ]

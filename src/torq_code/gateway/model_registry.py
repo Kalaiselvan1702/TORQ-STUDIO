@@ -208,13 +208,52 @@ CANONICAL_MODELS: list[ModelSpec] = [
         credential_env_var=None,
         endpoint="http://localhost:11434",
         context_capacity=32768,
-        max_output_tokens=4096,
+        max_output_tokens=8192,
         modalities=["text"],
         supports_tools=True,
         supports_reasoning=False,
         supports_streaming=False,
         is_preview=False,
         order=4,
+        description="",
+    ),
+]
+
+# Resolvable intra-provider alternate models for automatic failover without changing
+# the mandatory 4-model UI selector list returned by get_all_models().
+FALLBACK_MODELS: list[ModelSpec] = [
+    ModelSpec(
+        key="groq_gpt_oss_20b",
+        display_name="Groq GPT-OSS 20B",
+        provider="groq",
+        model_id="openai/gpt-oss-20b",
+        credential_env_var="GROQ_API_KEY",
+        endpoint="https://api.groq.com/openai/v1",
+        context_capacity=131072,
+        max_output_tokens=16384,
+        modalities=["text"],
+        supports_tools=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        is_preview=False,
+        order=11,
+        description="",
+    ),
+    ModelSpec(
+        key="gemini_3_1_flash_lite",
+        display_name="Gemini 3.1 Flash-Lite",
+        provider="gemini",
+        model_id="gemini-3.1-flash-lite",
+        credential_env_var="GEMINI_API_KEY",
+        endpoint="https://generativelanguage.googleapis.com",
+        context_capacity=1048576,
+        max_output_tokens=8192,
+        modalities=["text", "image"],
+        supports_tools=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        is_preview=False,
+        order=12,
         description="",
     ),
 ]
@@ -239,7 +278,7 @@ class ModelRegistry:
     @classmethod
     def get_model_by_key(cls, key: str) -> Optional[ModelSpec]:
         """Find model by internal key."""
-        for m in CANONICAL_MODELS:
+        for m in (*CANONICAL_MODELS, *FALLBACK_MODELS):
             if m.key == key:
                 return m
         return None
@@ -247,7 +286,7 @@ class ModelRegistry:
     @classmethod
     def get_model_by_id(cls, model_id: str) -> Optional[ModelSpec]:
         """Find model by exact API model ID."""
-        for m in CANONICAL_MODELS:
+        for m in (*CANONICAL_MODELS, *FALLBACK_MODELS):
             if m.model_id == model_id:
                 return m
         return None
@@ -260,20 +299,24 @@ class ModelRegistry:
         cleaned = identifier.strip().lower()
 
         # 1. Exact key match
-        for m in CANONICAL_MODELS:
+        for m in (*CANONICAL_MODELS, *FALLBACK_MODELS):
             if m.key.lower() == cleaned:
                 return m
 
         # 2. Exact model ID match
-        for m in CANONICAL_MODELS:
+        for m in (*CANONICAL_MODELS, *FALLBACK_MODELS):
             if m.model_id.lower() == cleaned:
                 return m
 
         # 3. Fuzzy identifier matching
         if "qwen3.8" in cleaned or "qwen 3.8" in cleaned or "qwen/qwen3.8" in cleaned:
             return cls.get_model_by_key("groq_qwen_3_8_27b")
+        if "gpt-oss-20b" in cleaned or "gpt_oss_20b" in cleaned or "20b" in cleaned:
+            return cls.get_model_by_key("groq_gpt_oss_20b")
         if "gpt-oss" in cleaned or "gpt_oss" in cleaned or "120b" in cleaned:
             return cls.get_model_by_key("groq_gpt_oss_120b")
+        if "3.1-flash-lite" in cleaned or "flash-lite" in cleaned or "flash_lite" in cleaned:
+            return cls.get_model_by_key("gemini_3_1_flash_lite")
         if "gemini" in cleaned or "flash" in cleaned:
             return cls.get_model_by_key("gemini_3_8_flash")
         if "coder" in cleaned or "ollama" in cleaned or "qwen2.5" in cleaned:

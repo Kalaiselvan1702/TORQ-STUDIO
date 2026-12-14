@@ -138,7 +138,7 @@ WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     WorkItemStatus.SUCCEEDED: frozenset(),
     WorkItemStatus.FAILED: frozenset({WorkItemStatus.READY}),  # bounded retry
     WorkItemStatus.BLOCKED: frozenset({WorkItemStatus.PENDING, WorkItemStatus.CANCELLED}),
-    WorkItemStatus.CANCELLED: frozenset(),
+    WorkItemStatus.CANCELLED: frozenset({WorkItemStatus.READY}),  # bounded retry after worker cancel
 }
 
 APPROVAL_TRANSITIONS: dict[ApprovalStatus, frozenset[ApprovalStatus]] = {

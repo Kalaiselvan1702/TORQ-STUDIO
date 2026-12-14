@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shutil
 import sys
 import time
@@ -203,6 +204,11 @@ class SandboxRunner:
                 proc.kill()
                 await self.sandbox._force_remove_container(docker_bin, container_name)
                 stdout_b, stderr_b = b"", b"Execution timed out in sandbox."
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                await self.sandbox._force_remove_container(docker_bin, container_name)
+                raise
 
             duration_ms = (time.monotonic() - t0) * 1000.0
             stdout_s, out_t = self.sandbox._truncate_stream(stdout_b)

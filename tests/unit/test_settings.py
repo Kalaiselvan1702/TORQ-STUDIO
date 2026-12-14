@@ -38,8 +38,8 @@ class TestSettingsDefaults:
 
     def test_default_iteration_limits(self):
         settings = Settings(_env_file=None)
-        assert settings.max_agent_iterations == 10
-        assert settings.max_repair_attempts == 3
+        assert settings.max_agent_iterations == 30
+        assert settings.max_repair_attempts == 2
 
     def test_cloud_defaults_disabled(self):
         settings = Settings(_env_file=None)
